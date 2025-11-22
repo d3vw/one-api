@@ -12,6 +12,7 @@ import (
 
 	"github.com/songquanpeng/one-api/common/ctxkey"
 	"github.com/songquanpeng/one-api/relay/adaptor"
+	openai_compatible "github.com/songquanpeng/one-api/relay/adaptor/openai_compatible"
 	"github.com/songquanpeng/one-api/relay/billing/ratio"
 	"github.com/songquanpeng/one-api/relay/meta"
 	"github.com/songquanpeng/one-api/relay/model"
@@ -195,7 +196,7 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 	for _, tool := range request.Tools {
 		openaiTool := model.Tool{
 			Type: "function",
-			Function: model.Function{
+			Function: &model.Function{
 				Name:        tool.Name,
 				Description: tool.Description,
 			},
@@ -230,9 +231,11 @@ func (a *Adaptor) DoRequest(c *gin.Context, meta *meta.Meta, requestBody io.Read
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Meta) (usage *model.Usage, err *model.ErrorWithStatusCode) {
 	if meta.IsStream {
-		err, usage = StreamHandler(c, resp, meta.PromptTokens, meta.ActualModelName)
+		// Use unified OpenAI-compatible streaming handler to enable consistent behavior and thinking support
+		err, usage = openai_compatible.StreamHandler(c, resp, meta.PromptTokens, meta.ActualModelName)
 	} else {
-		err, usage = Handler(c, resp, meta.PromptTokens, meta.ActualModelName)
+		// Use unified OpenAI-compatible non-stream handler
+		err, usage = openai_compatible.Handler(c, resp, meta.PromptTokens, meta.ActualModelName)
 	}
 	return
 }
@@ -268,4 +271,9 @@ func (a *Adaptor) GetCompletionRatio(modelName string) float64 {
 	}
 	// Default completion ratio for Cloudflare
 	return 1.0
+}
+
+// DefaultToolingConfig returns Cloudflare tooling defaults (no published server-side tool fees as of 2025-11-12).
+func (a *Adaptor) DefaultToolingConfig() adaptor.ChannelToolConfig {
+	return CloudflareToolingDefaults
 }

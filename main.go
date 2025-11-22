@@ -1,17 +1,20 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"encoding/base64"
-	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"strconv"
+	"syscall"
 	"time"
 
-	gmw "github.com/Laisky/gin-middlewares/v6"
-	glog "github.com/Laisky/go-utils/v5/log"
+	"github.com/Laisky/errors/v2"
+	gmw "github.com/Laisky/gin-middlewares/v7"
+	glog "github.com/Laisky/go-utils/v6/log"
 	"github.com/Laisky/zap"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-contrib/sessions/cookie"
@@ -22,6 +25,7 @@ import (
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/client"
 	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/graceful"
 	"github.com/songquanpeng/one-api/common/i18n"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/controller"
@@ -38,20 +42,32 @@ import (
 var buildFS embed.FS
 
 func main() {
+	ctx := context.Background()
+
 	common.Init()
 	logger.SetupLogger()
-	logger.Logger.Info(fmt.Sprintf("One API %s started", common.Version))
+	logger.StartLogRetentionCleaner(ctx, config.LogRetentionDays, logger.LogDir)
 
-	if os.Getenv("GIN_MODE") != gin.DebugMode {
+	// Setup enhanced logger with alertPusher integration
+	logger.SetupEnhancedLogger(ctx)
+
+	logger.Logger.Info("One API started", zap.String("version", common.Version))
+
+	if config.GinMode != gin.DebugMode {
 		gin.SetMode(gin.ReleaseMode)
 	}
-	if config.DebugEnabled {
-		logger.Logger.Info("running in debug mode")
+
+	// check theme
+	logger.Logger.Info("using theme", zap.String("theme", config.Theme))
+	if err := isThemeValid(); err != nil {
+		logger.Logger.Fatal("invalid theme", zap.Error(err))
 	}
 
 	// Initialize SQL Database
 	model.InitDB()
 	model.InitLogDB()
+	model.StartTraceRetentionCleaner(ctx, config.TraceRetentionDays)
+	model.StartAsyncTaskRetentionCleaner(ctx, config.AsyncTaskRetentionDays)
 
 	var err error
 	err = model.CreateRootAccountIfNeed()
@@ -68,34 +84,27 @@ func main() {
 	// Initialize Redis
 	err = common.InitRedisClient()
 	if err != nil {
-		logger.Logger.Fatal("failed to initialize Redis: " + err.Error())
+		logger.Logger.Fatal("failed to initialize Redis", zap.Error(err))
 	}
 
 	// Initialize options
 	model.InitOptionMap()
-	logger.Logger.Info(fmt.Sprintf("using theme %s", config.Theme))
-	if common.RedisEnabled {
+	if common.IsRedisEnabled() {
 		// for compatibility with old versions
 		config.MemoryCacheEnabled = true
 	}
 	if config.MemoryCacheEnabled {
-		logger.Logger.Info("memory cache enabled")
-		logger.Logger.Info(fmt.Sprintf("sync frequency: %d seconds", config.SyncFrequency))
+		logger.Logger.Info("memory cache enabled", zap.Int("sync_frequency", config.SyncFrequency))
 		model.InitChannelCache()
 	}
 	if config.MemoryCacheEnabled {
 		go model.SyncOptions(config.SyncFrequency)
 		go model.SyncChannelCache(config.SyncFrequency)
 	}
-	if os.Getenv("CHANNEL_TEST_FREQUENCY") != "" {
-		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_TEST_FREQUENCY"))
-		if err != nil {
-			logger.Logger.Fatal("failed to parse CHANNEL_TEST_FREQUENCY: " + err.Error())
-		}
-		go controller.AutomaticallyTestChannels(frequency)
+	if config.ChannelTestFrequency > 0 {
+		go controller.AutomaticallyTestChannels(config.ChannelTestFrequency)
 	}
-	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
-		config.BatchUpdateEnabled = true
+	if config.BatchUpdateEnabled {
 		logger.Logger.Info("batch update enabled with interval " + strconv.Itoa(config.BatchUpdateInterval) + "s")
 		model.InitBatchUpdater()
 	}
@@ -107,17 +116,17 @@ func main() {
 	if config.EnablePrometheusMetrics {
 		startTime := time.Unix(common.StartTime, 0)
 		if err := monitor.InitPrometheusMonitoring(common.Version, startTime.Format(time.RFC3339), runtime.Version(), startTime); err != nil {
-			logger.Logger.Fatal("failed to initialize Prometheus monitoring: " + err.Error())
+			logger.Logger.Fatal("failed to initialize Prometheus monitoring", zap.Error(err))
 		}
 		logger.Logger.Info("Prometheus monitoring initialized")
 
 		// Initialize database monitoring
 		if err := model.InitPrometheusDBMonitoring(); err != nil {
-			logger.Logger.Fatal("failed to initialize database monitoring: " + err.Error())
+			logger.Logger.Fatal("failed to initialize database monitoring", zap.Error(err))
 		}
 
 		// Initialize Redis monitoring if enabled
-		if common.RedisEnabled {
+		if common.IsRedisEnabled() {
 			common.InitPrometheusRedisMonitoring()
 		}
 	}
@@ -132,9 +141,6 @@ func main() {
 	if err := i18n.Init(); err != nil {
 		logger.Logger.Fatal("failed to initialize i18n", zap.Error(err))
 	}
-
-	// Ensure logger is initialized
-	logger.SetupLogger()
 
 	logLevel := glog.LevelInfo
 	if config.DebugEnabled {
@@ -155,6 +161,7 @@ func main() {
 	// This will cause SSE not to work!!!
 	//server.Use(gzip.Gzip(gzip.DefaultCompression))
 	server.Use(middleware.RequestId())
+	server.Use(middleware.TracingMiddleware())
 	server.Use(middleware.Language())
 
 	// Add Prometheus middleware if enabled
@@ -175,15 +182,19 @@ func main() {
 		sessionStore = cookie.NewStore(sessionSecret, sessionSecret)
 	}
 
-	if config.DisableCookieSecret {
-		logger.Logger.Warn("DISABLE_COOKIE_SECURE is set, using insecure cookie store")
-		sessionStore.Options(sessions.Options{
-			Path:     "/",
-			MaxAge:   86400 * 30,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   false,
-		})
+	cookieSecure := false
+	if config.EnableCookieSecure {
+		cookieSecure = true
+	} else {
+		logger.Logger.Warn("ENABLE_COOKIE_SECURE is not set, using insecure cookie store")
 	}
+	sessionStore.Options(sessions.Options{
+		Path:     "/",
+		MaxAge:   3600 * config.CookieMaxAgeHours,
+		HttpOnly: true,
+		Secure:   cookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
 	server.Use(sessions.Sessions("session", sessionStore))
 
 	// Add Prometheus metrics endpoint if enabled
@@ -193,13 +204,54 @@ func main() {
 	}
 
 	router.SetRouter(server, buildFS)
-	var port = os.Getenv("PORT")
+	port := config.ServerPort
 	if port == "" {
 		port = strconv.Itoa(*common.Port)
 	}
-	logger.Logger.Info(fmt.Sprintf("server started on http://localhost:%s", port))
-	err = server.Run(":" + port)
-	if err != nil {
-		logger.Logger.Fatal("failed to start HTTP server: " + err.Error())
+	addr := ":" + port
+	srv := &http.Server{Addr: addr, Handler: server}
+
+	// Start server in background
+	go func() {
+		logger.Logger.Info("server started", zap.String("address", "http://localhost:"+port))
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Logger.Fatal("failed to start HTTP server", zap.Error(err))
+		}
+	}()
+
+	// Handle shutdown signals
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	logger.Logger.Info("shutdown signal received, starting graceful drain")
+	graceful.SetDraining()
+
+	// Stop accepting new requests and wait for handlers to return
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Duration(config.ShutdownTimeoutSec)*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Logger.Error("server shutdown error", zap.Error(err))
 	}
+
+	// Drain critical background tasks (billing, refunds, etc.)
+	if err := graceful.Drain(shutdownCtx); err != nil {
+		logger.Logger.Error("graceful drain finished with timeout/error", zap.Error(err))
+	}
+
+	// Close DB after all drains complete
+	if derr := model.CloseDB(); derr != nil {
+		logger.Logger.Error("failed to close database", zap.Error(derr))
+	}
+}
+
+func isThemeValid() error {
+	if !config.ValidThemes[config.Theme] {
+		return errors.Errorf("invalid theme: %s", config.Theme)
+	}
+
+	if config.Theme != "modern" {
+		logger.Logger.Warn("recommend using the default modern theme, as the other themes are no longer being actively maintained.")
+	}
+
+	return nil
 }

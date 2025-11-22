@@ -3,6 +3,9 @@ package relay
 import (
 	"testing"
 
+	"github.com/songquanpeng/one-api/relay/adaptor/ali"
+	"github.com/songquanpeng/one-api/relay/adaptor/openrouter"
+	"github.com/songquanpeng/one-api/relay/adaptor/xai"
 	"github.com/songquanpeng/one-api/relay/apitype"
 )
 
@@ -20,9 +23,11 @@ func TestAdapterPricingImplementations(t *testing.T) {
 		{"Ali", apitype.Ali, "qwen-turbo", false},
 		{"Baidu", apitype.Baidu, "ERNIE-4.0-8K", false},
 		{"Tencent", apitype.Tencent, "hunyuan-lite", false},
-		{"Gemini", apitype.Gemini, "gemini-pro", false},
+		{"Gemini", apitype.Gemini, "gemini-2.5-flash", false},
 		{"Xunfei", apitype.Xunfei, "Spark-Lite", false},
-		{"VertexAI", apitype.VertexAI, "gemini-pro", false},
+		{"VertexAI", apitype.VertexAI, "gemini-2.5-flash", false},
+		{"xAI", apitype.XAI, "grok-3", false},
+		{"AWS Bedrock/Mistral AI", apitype.AwsClaude, "mistral-pixtral-large-2502", false},
 		// Adapters that still use DefaultPricingMethods (expected to have empty pricing)
 		{"Ollama", apitype.Ollama, "llama2", true},
 		{"Cohere", apitype.Cohere, "command", false},
@@ -78,26 +83,126 @@ func TestSpecificAdapterPricing(t *testing.T) {
 			t.Fatal("Ali adaptor not found")
 		}
 
-		// Ali uses RMB pricing with ratio.MilliTokensRmb = 3.5
+		// Verify adapter pricing matches the authoritative ModelRatios table.
+		testModels := []string{"qwen-turbo", "qwen-plus", "qwen-max"}
+
+		for _, model := range testModels {
+			expectedConfig, ok := ali.ModelRatios[model]
+			if !ok {
+				t.Fatalf("Ali model %s missing from ModelRatios", model)
+			}
+
+			ratio := adaptor.GetModelRatio(model)
+			completionRatio := adaptor.GetCompletionRatio(model)
+
+			if ratio != expectedConfig.Ratio {
+				t.Errorf("Ali %s: expected ratio %.6f, got %.6f", model, expectedConfig.Ratio, ratio)
+			}
+			if completionRatio != expectedConfig.CompletionRatio {
+				t.Errorf("Ali %s: expected completion ratio %.2f, got %.2f", model, expectedConfig.CompletionRatio, completionRatio)
+			}
+		}
+	})
+
+	// H0llyW00dzZ: I'm writing this test myself now because this codebase is too complex.
+	t.Run("OpenRouter_Pricing", func(t *testing.T) {
+		adaptor := &openrouter.Adaptor{}
+
+		// Test GetDefaultModelPricing
+		defaultPricing := adaptor.GetDefaultModelPricing()
+		if len(defaultPricing) == 0 {
+			t.Fatal("OpenRouter: GetDefaultModelPricing returned empty map")
+		}
+
+		t.Logf("OpenRouter: Found %d models with pricing", len(defaultPricing))
+
+		// Test specific OpenRouter models to ensure they have proper pricing
 		testModels := map[string]struct {
-			expectedRatio           float64
-			expectedCompletionRatio float64
+			expectValidRatio      bool
+			expectValidCompletion bool
 		}{
-			"qwen-turbo": {0.3 * 3.5, 1.0}, // 0.3 * ratio.MilliTokensRmb
-			"qwen-plus":  {0.8 * 3.5, 1.0}, // 0.8 * ratio.MilliTokensRmb
-			"qwen-max":   {2.4 * 3.5, 1.0}, // 2.4 * ratio.MilliTokensRmb
+			"openai/gpt-4o":                    {true, true},
+			"anthropic/claude-3-sonnet":        {true, true},
+			"meta-llama/llama-3.1-8b-instruct": {true, true},
 		}
 
 		for model, expected := range testModels {
 			ratio := adaptor.GetModelRatio(model)
 			completionRatio := adaptor.GetCompletionRatio(model)
 
-			if ratio != expected.expectedRatio {
-				t.Errorf("Ali %s: expected ratio %.6f, got %.6f", model, expected.expectedRatio, ratio)
+			if expected.expectValidRatio && ratio <= 0 {
+				t.Errorf("OpenRouter %s: expected valid ratio, got %.6f", model, ratio)
 			}
-			if completionRatio != expected.expectedCompletionRatio {
-				t.Errorf("Ali %s: expected completion ratio %.2f, got %.2f", model, expected.expectedCompletionRatio, completionRatio)
+			if expected.expectValidCompletion && completionRatio <= 0 {
+				t.Errorf("OpenRouter %s: expected valid completion ratio, got %.2f", model, completionRatio)
 			}
+
+			t.Logf("OpenRouter %s: ratio=%.6f, completion_ratio=%.2f", model, ratio, completionRatio)
+		}
+	})
+
+	t.Run("xAI_Pricing", func(t *testing.T) {
+		adaptor := GetAdaptor(apitype.XAI)
+		if adaptor == nil {
+			t.Fatal("xAI_Pricing not found")
+		}
+
+		testModels := map[string]string{
+			"grok-code-fast-1":          "$0.20 input, $0.02 cached input, $1.50 output",
+			"grok-4-0709":               "$3.00 input, $15.00 output",
+			"grok-4-fast-reasoning":     "$0.20 input, $0.05 cached input, $0.50 output",
+			"grok-4-fast":               "$0.20 input, $0.05 cached input, $0.50 output",
+			"grok-4-fast-non-reasoning": "$0.20 input, $0.05 cached input, $0.50 output",
+			"grok-3":                    "$3.00 input, $15.00 output",
+			"grok-3-mini":               "$0.30 input, $0.50 output",
+			"grok-2-vision-1212":        "$2.00 input, $10.00 output",
+		}
+
+		for model, description := range testModels {
+			expectedConfig, ok := xai.ModelRatios[model]
+			if !ok {
+				t.Fatalf("xAI model %s missing from ModelRatios", model)
+			}
+
+			ratio := adaptor.GetModelRatio(model)
+			completionRatio := adaptor.GetCompletionRatio(model)
+
+			if ratio != expectedConfig.Ratio {
+				t.Errorf("xAI %s: expected ratio %.6f, got %.6f (%s)",
+					model, expectedConfig.Ratio, ratio, description)
+			}
+			if completionRatio != expectedConfig.CompletionRatio {
+				t.Errorf("xAI %s: expected completion ratio %.2f, got %.2f (%s)",
+					model, expectedConfig.CompletionRatio, completionRatio, description)
+			}
+
+			t.Logf("xAI %s: ratio=%.6f (expected %.6f), completion_ratio=%.2f (expected %.2f) - %s",
+				model, ratio, expectedConfig.Ratio, completionRatio, expectedConfig.CompletionRatio,
+				description)
+		}
+
+		imageModels := []string{"grok-2-image-1212", "grok-2-image"}
+		for _, imageModel := range imageModels {
+			expectedImageConfig, ok := xai.ModelRatios[imageModel]
+			if !ok {
+				t.Fatalf("xAI image model %s missing from ModelRatios", imageModel)
+			}
+
+			imageModelRatio := adaptor.GetModelRatio(imageModel)
+			imageModelCompletionRatio := adaptor.GetCompletionRatio(imageModel)
+
+			if imageModelRatio != expectedImageConfig.Ratio {
+				t.Errorf("xAI %s: expected ratio %.6f, got %.6f (Image model: $%.2f per image)",
+					imageModel, expectedImageConfig.Ratio, imageModelRatio, expectedImageConfig.Image.PricePerImageUsd)
+			}
+			if imageModelCompletionRatio != expectedImageConfig.CompletionRatio {
+				t.Errorf("xAI %s: expected completion ratio %.2f, got %.2f",
+					imageModel, expectedImageConfig.CompletionRatio, imageModelCompletionRatio)
+			}
+
+			t.Logf("xAI %s: ratio=%.6f (expected %.6f), completion_ratio=%.2f (expected %.2f) - $%.2f per image",
+				imageModel, imageModelRatio, expectedImageConfig.Ratio, imageModelCompletionRatio, expectedImageConfig.CompletionRatio,
+				expectedImageConfig.Image.PricePerImageUsd)
 		}
 	})
 
@@ -112,9 +217,9 @@ func TestSpecificAdapterPricing(t *testing.T) {
 			expectedRatio           float64
 			expectedCompletionRatio float64
 		}{
-			"gemini-pro":       {0.5 * 0.5, 3.0},   // 0.5 * ratio.MilliTokensUsd
-			"gemini-1.5-flash": {0.075 * 0.5, 4.0}, // 0.075 * ratio.MilliTokensUsd
-			"gemini-1.5-pro":   {1.25 * 0.5, 4.0},  // 1.25 * ratio.MilliTokensUsd
+			"gemini-2.5-pro":   {1.25 * 0.5, 10.0 / 1.25},
+			"gemini-2.5-flash": {0.30 * 0.5, 2.5 / 0.30},
+			"gemini-2.0-flash": {0.10 * 0.5, 0.40 / 0.10},
 		}
 
 		for model, expected := range testModels {
@@ -137,7 +242,7 @@ func TestSpecificAdapterPricing(t *testing.T) {
 		}
 
 		// VertexAI should have the same pricing as Gemini for shared models
-		testModels := []string{"gemini-pro", "gemini-1.5-flash", "gemini-1.5-pro"}
+		testModels := []string{"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"}
 
 		for _, model := range testModels {
 			ratio := adaptor.GetModelRatio(model)
@@ -167,6 +272,7 @@ func TestPricingConsistency(t *testing.T) {
 		{"Gemini", apitype.Gemini},
 		{"Xunfei", apitype.Xunfei},
 		{"VertexAI", apitype.VertexAI},
+		{"xAI", apitype.XAI},
 	}
 
 	for _, adapter := range adapters {
@@ -213,6 +319,8 @@ func TestFallbackPricing(t *testing.T) {
 		{"Gemini", apitype.Gemini},
 		{"Xunfei", apitype.Xunfei},
 		{"VertexAI", apitype.VertexAI},
+		{"xAI", apitype.XAI},
+		{"AWS Bedrock", apitype.AwsClaude},
 	}
 
 	unknownModel := "unknown-test-model-12345"

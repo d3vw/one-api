@@ -4,21 +4,24 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay"
+	"github.com/songquanpeng/one-api/relay/channeltype"
 )
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
+// func min(a, b int) int {
+// 	if a < b {
+// 		return a
+// 	}
+// 	return b
+// }
 
 func TestDashboardListModels(t *testing.T) {
 	// Initialize the database for testing
@@ -158,8 +161,8 @@ func TestModelEndpointsDifference(t *testing.T) {
 		Data    map[int][]string `json:"data"`
 	}
 	var allModelsResponse struct {
-		Object string        `json:"object"`
-		Data   []interface{} `json:"data"`
+		Object string `json:"object"`
+		Data   []any  `json:"data"`
 	}
 
 	err1 := json.Unmarshal(w1.Body.Bytes(), &dashboardResponse)
@@ -176,7 +179,7 @@ func TestModelEndpointsDifference(t *testing.T) {
 	assert.IsType(t, map[int][]string{}, dashboardResponse.Data)
 
 	// ListAllModels should return a list of model objects
-	assert.IsType(t, []interface{}{}, allModelsResponse.Data)
+	assert.IsType(t, []any{}, allModelsResponse.Data)
 
 	t.Logf("✓ Confirmed that /api/models and /api/channel/models return different data structures")
 	t.Logf("  - /api/models returns channel-type-to-models mapping with %d channel types", len(dashboardResponse.Data))
@@ -215,17 +218,111 @@ func TestDeepSeekModelsInDashboard(t *testing.T) {
 	// Verify that DeepSeek models are included
 	expectedModels := []string{"deepseek-chat", "deepseek-reasoner"}
 	for _, expectedModel := range expectedModels {
-		found := false
-		for _, model := range deepSeekModels {
-			if model == expectedModel {
-				found = true
-				break
-			}
-		}
+		found := slices.Contains(deepSeekModels, expectedModel)
 		assert.True(t, found, "Expected DeepSeek model %s should be present", expectedModel)
 	}
 
 	t.Logf("✓ DeepSeek channel type %d has %d models: %v", DeepSeekChannelType, len(deepSeekModels), deepSeekModels)
+}
+
+func TestListAllModelsIncludesCustomChannelModels(t *testing.T) {
+	model.InitDB()
+	gin.SetMode(gin.TestMode)
+	channel := &model.Channel{
+		Name:   "list-all-custom",
+		Type:   channeltype.OpenAI,
+		Status: model.ChannelStatusEnabled,
+		Models: "",
+		Group:  "default",
+	}
+	overrides := map[string]model.ModelConfigLocal{
+		"custom-alpha": {
+			Ratio:           0.0000025,
+			CompletionRatio: 1.6,
+			MaxTokens:       4096,
+		},
+	}
+	require.NoError(t, channel.SetModelPriceConfigs(overrides))
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	router := gin.New()
+	router.GET("/v1/models", ListAllModels)
+	req, _ := http.NewRequest("GET", "/v1/models", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp struct {
+		Object string `json:"object"`
+		Data   []struct {
+			Id      string `json:"id"`
+			OwnedBy string `json:"owned_by"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "list", resp.Object)
+	found := false
+	for _, m := range resp.Data {
+		if m.Id == "custom-alpha" {
+			found = true
+			break
+		}
+	}
+	require.True(t, found, "expected custom-alpha to be listed in /v1/models response")
+}
+
+func TestListAllModelsCacheInvalidationAfterChannelChange(t *testing.T) {
+	model.InitDB()
+	gin.SetMode(gin.TestMode)
+
+	router := gin.New()
+	router.GET("/v1/models", ListAllModels)
+
+	// Warm the cache with the current state (no custom channel overrides yet).
+	preReq, _ := http.NewRequest("GET", "/v1/models", nil)
+	preResp := httptest.NewRecorder()
+	router.ServeHTTP(preResp, preReq)
+	require.Equal(t, http.StatusOK, preResp.Code)
+
+	channel := &model.Channel{
+		Name:   "cache-invalidation",
+		Type:   channeltype.OpenAI,
+		Status: model.ChannelStatusEnabled,
+		Models: "",
+		Group:  "default",
+	}
+	overrides := map[string]model.ModelConfigLocal{
+		"cache-alpha": {
+			Ratio:           0.000003,
+			CompletionRatio: 1.7,
+			MaxTokens:       2048,
+		},
+	}
+	require.NoError(t, channel.SetModelPriceConfigs(overrides))
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	req, _ := http.NewRequest("GET", "/v1/models", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp struct {
+		Object string `json:"object"`
+		Data   []struct {
+			Id      string `json:"id"`
+			OwnedBy string `json:"owned_by"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "list", resp.Object)
+	var found bool
+	for _, m := range resp.Data {
+		if m.Id == "cache-alpha" {
+			found = true
+			break
+		}
+	}
+	require.True(t, found, "expected cache-alpha to appear after channel update even with warm cache")
 }
 
 func TestChannelDefaultPricing(t *testing.T) {
@@ -240,8 +337,8 @@ func TestChannelDefaultPricing(t *testing.T) {
 	router := gin.New()
 	router.GET("/api/channel/default-pricing", GetChannelDefaultPricing)
 
-	// Test Custom channel (should return global pricing from all adapters)
-	req1, _ := http.NewRequest("GET", "/api/channel/default-pricing?type=8", nil) // Custom = 8
+	// Test OpenAI-compatible channel (should return global pricing from all adapters)
+	req1, _ := http.NewRequest("GET", "/api/channel/default-pricing?type=50", nil) // OpenAICompatible = 50
 	w1 := httptest.NewRecorder()
 	router.ServeHTTP(w1, req1)
 
@@ -259,10 +356,10 @@ func TestChannelDefaultPricing(t *testing.T) {
 	assert.True(t, customResponse.Success)
 
 	// Parse the JSON strings to verify they contain models from multiple adapters
-	var customModelRatios map[string]float64
-	err1 = json.Unmarshal([]byte(customResponse.Data.ModelRatio), &customModelRatios)
+	var compatibleModelRatios map[string]float64
+	err1 = json.Unmarshal([]byte(customResponse.Data.ModelRatio), &compatibleModelRatios)
 	assert.NoError(t, err1)
-	assert.NotEmpty(t, customModelRatios, "Custom channel should have model ratios")
+	assert.NotEmpty(t, compatibleModelRatios, "OpenAI-compatible channel should have model ratios")
 
 	// Test specific channel type (should return only that adapter's pricing)
 	req2, _ := http.NewRequest("GET", "/api/channel/default-pricing?type=40", nil) // DeepSeek = 40
@@ -288,9 +385,9 @@ func TestChannelDefaultPricing(t *testing.T) {
 	assert.NotEmpty(t, deepseekModelRatios, "DeepSeek channel should have model ratios")
 
 	// Custom should have significantly more models since it includes all adapters
-	assert.Greater(t, len(customModelRatios), len(deepseekModelRatios),
-		"Custom channel should have more models than specific channel")
+	assert.Greater(t, len(compatibleModelRatios), len(deepseekModelRatios),
+		"OpenAI-compatible channel should have more models than specific channel")
 
-	t.Logf("✓ Custom channel has %d models from global pricing", len(customModelRatios))
+	t.Logf("✓ OpenAI-compatible channel has %d models from global pricing", len(compatibleModelRatios))
 	t.Logf("✓ Specific channel has %d models from its adapter", len(deepseekModelRatios))
 }

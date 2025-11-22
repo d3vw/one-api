@@ -4,15 +4,20 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/Laisky/errors/v2"
+	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/ctxkey"
+	"github.com/songquanpeng/one-api/common/helper"
+	dbmodel "github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/model"
 )
 
@@ -64,7 +69,7 @@ func TestShouldRetry(t *testing.T) {
 			c, _ := gin.CreateTestContext(nil)
 			c.Set(ctxkey.SpecificChannelId, tt.specificChannel)
 
-			err := shouldRetry(c, tt.statusCode)
+			err := shouldRetry(c, tt.statusCode, nil)
 
 			if tt.expectError {
 				assert.Error(t, err)
@@ -78,6 +83,45 @@ func TestShouldRetry(t *testing.T) {
 	}
 }
 
+func TestIsInternalInfraError(t *testing.T) {
+	t.Run("returns true for ffprobe unavailable", func(t *testing.T) {
+		err := errors.Wrap(helper.ErrFFProbeUnavailable, "ffprobe missing")
+		require.True(t, isInternalInfraError(errors.Wrap(err, "count audio tokens failed")))
+	})
+
+	t.Run("returns false for other errors", func(t *testing.T) {
+		require.False(t, isInternalInfraError(errors.New("some other error")))
+	})
+}
+
+func TestProcessChannelRelayError_InternalInfraFailureDoesNotSuspend(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	ctx := gmw.Ctx(c)
+
+	wrappedErr := errors.Wrap(helper.ErrFFProbeUnavailable, "ffprobe exited with 127")
+	innerErr := errors.Wrap(wrappedErr, "failed to get audio duration")
+	outerErr := errors.Wrap(innerErr, "failed to get audio tokens")
+
+	originalDB := dbmodel.DB
+	dbmodel.DB = nil
+	defer func() { dbmodel.DB = originalDB }()
+
+	relayErr := model.ErrorWithStatusCode{
+		StatusCode: http.StatusInternalServerError,
+		Error: model.Error{
+			Message:  "internal ffprobe missing",
+			Type:     "internal_error",
+			Code:     "count_audio_tokens_failed",
+			RawError: outerErr,
+		},
+	}
+
+	require.NotPanics(t, func() {
+		processChannelRelayError(ctx, 1, 2, "test-channel", "default", "whisper-1", relayErr)
+	})
+}
 func TestProcessChannelRelayError_StatusTooManyRequests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -562,25 +606,25 @@ func TestProcessChannelRelayError(t *testing.T) {
 			description:              "Rate limit errors should suspend the specific model temporarily",
 		},
 		{
-			name:                     "500 Internal Server Error should disable channel",
+			name:                     "500 Internal Server Error should suspend ability briefly (no auto-disable by default)",
 			statusCode:               http.StatusInternalServerError,
-			expectedChannelDisabled:  true,
-			expectedAbilitySuspended: false,
-			description:              "Server errors indicate channel problems and should disable the channel",
+			expectedChannelDisabled:  false,
+			expectedAbilitySuspended: true,
+			description:              "Server transient errors suspend the specific ability for a short window",
 		},
 		{
-			name:                     "401 Unauthorized should disable channel",
+			name:                     "401 Unauthorized should suspend ability and may auto-disable if policy deems fatal",
 			statusCode:               http.StatusUnauthorized,
-			expectedChannelDisabled:  true,
-			expectedAbilitySuspended: false,
-			description:              "Authentication errors indicate channel configuration issues",
+			expectedChannelDisabled:  false,
+			expectedAbilitySuspended: true,
+			description:              "Auth errors suspend ability; auto-disable is policy-driven",
 		},
 		{
-			name:                     "403 Forbidden should disable channel",
+			name:                     "403 Forbidden should suspend ability and may auto-disable if policy deems fatal",
 			statusCode:               http.StatusForbidden,
-			expectedChannelDisabled:  true,
-			expectedAbilitySuspended: false,
-			description:              "Permission errors indicate channel configuration issues",
+			expectedChannelDisabled:  false,
+			expectedAbilitySuspended: true,
+			description:              "Permission errors suspend ability; auto-disable is policy-driven",
 		},
 	}
 

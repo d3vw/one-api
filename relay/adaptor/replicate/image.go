@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
+	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/image/webp"
@@ -50,7 +51,7 @@ func ImageHandler(c *gin.Context, resp *http.Response) (
 	for {
 		err = func() error {
 			// get task
-			taskReq, err := http.NewRequestWithContext(c.Request.Context(),
+			taskReq, err := http.NewRequestWithContext(gmw.Ctx(c),
 				http.MethodGet, respData.URLs.Get, nil)
 			if err != nil {
 				return errors.Wrap(err, "new request")
@@ -104,10 +105,9 @@ func ImageHandler(c *gin.Context, resp *http.Response) (
 			}
 
 			for _, imgOut := range output {
-				imgOut := imgOut
 				pool.Go(func() error {
 					// download image
-					downloadReq, err := http.NewRequestWithContext(c.Request.Context(),
+					downloadReq, err := http.NewRequestWithContext(gmw.Ctx(c),
 						http.MethodGet, imgOut, nil)
 					if err != nil {
 						return errors.Wrap(err, "new request")

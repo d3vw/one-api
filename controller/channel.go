@@ -1,12 +1,14 @@
 package controller
 
 import (
+	"bytes"
 	"encoding/json"
-	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
 	"github.com/songquanpeng/one-api/common/config"
@@ -19,12 +21,115 @@ import (
 	"github.com/songquanpeng/one-api/relay/pricing"
 )
 
+type channelPayload struct {
+	*model.Channel
+	Tooling json.RawMessage `json:"tooling"`
+}
+
+func bindChannelPayload(c *gin.Context) (*model.Channel, json.RawMessage, error) {
+	payload := channelPayload{Channel: &model.Channel{}}
+	if err := c.ShouldBindJSON(&payload); err != nil {
+		return nil, nil, err
+	}
+	return payload.Channel, payload.Tooling, nil
+}
+
+func parseToolingConfigPayload(raw json.RawMessage) (*model.ChannelToolingConfig, bool, error) {
+	if raw == nil {
+		return nil, false, nil
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, true, nil
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, true, nil
+	}
+
+	// Handle the common case where the tooling payload is provided as a JSON string.
+	var toolingString string
+	if err := json.Unmarshal(trimmed, &toolingString); err == nil {
+		if strings.TrimSpace(toolingString) == "" {
+			return nil, true, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(toolingString), "null") {
+			return nil, true, nil
+		}
+
+		var cfg model.ChannelToolingConfig
+		if err := json.Unmarshal([]byte(toolingString), &cfg); err != nil {
+			return nil, true, err
+		}
+		return &cfg, true, nil
+	}
+
+	// Otherwise, treat the payload as a JSON object.
+	var cfg model.ChannelToolingConfig
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return nil, true, err
+	}
+	return &cfg, true, nil
+}
+
+func convertAdaptorVideoPricing(cfg *adaptor.VideoPricingConfig) *model.VideoPricingLocal {
+	if cfg == nil || !cfg.HasData() {
+		return nil
+	}
+	local := &model.VideoPricingLocal{
+		PerSecondUsd: cfg.PerSecondUsd,
+	}
+	if strings.TrimSpace(cfg.BaseResolution) != "" {
+		local.BaseResolution = cfg.BaseResolution
+	}
+	if len(cfg.ResolutionMultipliers) > 0 {
+		local.ResolutionMultipliers = make(map[string]float64, len(cfg.ResolutionMultipliers))
+		maps.Copy(local.ResolutionMultipliers, cfg.ResolutionMultipliers)
+	}
+	return local
+}
+
+func buildChannelResponsePayload(channel *model.Channel) any {
+	response := struct {
+		*model.Channel
+		Tooling *string `json:"tooling,omitempty"`
+	}{Channel: channel}
+
+	if tooling := channel.GetToolingConfig(); tooling != nil {
+		if data, err := json.Marshal(tooling); err == nil {
+			toolingStr := string(data)
+			response.Tooling = &toolingStr
+		} else {
+			logger.Logger.Error("failed to marshal tooling config", zap.Int("channel_id", channel.Id), zap.Error(err))
+		}
+	}
+
+	return response
+}
+
+// GetAllChannels lists channel records with pagination and optional sorting parameters.
 func GetAllChannels(c *gin.Context) {
 	p, _ := strconv.Atoi(c.Query("p"))
 	if p < 0 {
 		p = 0
 	}
-	channels, err := model.GetAllChannels(p*config.MaxItemsPerPage, config.MaxItemsPerPage, "limited")
+
+	// Get page size from query parameter, default to config value
+	size, _ := strconv.Atoi(c.Query("size"))
+	if size <= 0 {
+		size = config.DefaultItemsPerPage
+	}
+	if size > config.MaxItemsPerPage {
+		size = config.MaxItemsPerPage
+	}
+
+	sortBy := c.Query("sort")
+	sortOrder := c.Query("order")
+	if sortOrder == "" {
+		sortOrder = "desc"
+	}
+
+	channels, err := model.GetAllChannels(p*size, size, "limited", sortBy, sortOrder)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -32,17 +137,35 @@ func GetAllChannels(c *gin.Context) {
 		})
 		return
 	}
+
+	// Get total count for pagination
+	totalCount, err := model.GetChannelCount()
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data":    channels,
+		"total":   totalCount,
 	})
-	return
 }
 
+// SearchChannels performs a keyword search across channels and returns the matching results.
 func SearchChannels(c *gin.Context) {
 	keyword := c.Query("keyword")
-	channels, err := model.SearchChannels(keyword)
+	sortBy := c.Query("sort")
+	sortOrder := c.Query("order")
+	if sortOrder == "" {
+		sortOrder = "desc"
+	}
+
+	channels, err := model.SearchChannels(keyword, sortBy, sortOrder)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -55,9 +178,9 @@ func SearchChannels(c *gin.Context) {
 		"message": "",
 		"data":    channels,
 	})
-	return
 }
 
+// GetChannel retrieves a single channel by ID and returns its full configuration.
 func GetChannel(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -78,14 +201,151 @@ func GetChannel(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    channel,
+		"data":    buildChannelResponsePayload(channel),
 	})
-	return
 }
 
+// AddChannel creates one or more channels using the posted configuration payload.
 func AddChannel(c *gin.Context) {
-	channel := model.Channel{}
-	err := c.ShouldBindJSON(&channel)
+	channel, toolingRaw, err := bindChannelPayload(c)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	// Disallow empty channel name
+	if strings.TrimSpace(channel.Name) == "" {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Channel name is required",
+		})
+		return
+	}
+
+	// Validate inference profile ARN map if provided
+	if channel.InferenceProfileArnMap != nil && *channel.InferenceProfileArnMap != "" {
+		err = model.ValidateInferenceProfileArnMapJSON(*channel.InferenceProfileArnMap)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "Invalid inference profile ARN map: " + err.Error(),
+			})
+			return
+		}
+	}
+
+	if toolingCfg, provided, err := parseToolingConfigPayload(toolingRaw); err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Invalid tooling config: " + err.Error(),
+		})
+		return
+	} else if provided {
+		if err := channel.SetToolingConfig(toolingCfg); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "Failed to persist tooling config: " + err.Error(),
+			})
+			return
+		}
+	}
+
+	channel.CreatedTime = helper.GetTimestamp()
+	// Sanitize testing model at creation: only keep if present in models list
+	if channel.TestingModel != nil {
+		tm := strings.TrimSpace(*channel.TestingModel)
+		if tm == "" {
+			channel.TestingModel = nil
+		} else {
+			ok := false
+			for name := range strings.SplitSeq(channel.Models, ",") {
+				if strings.TrimSpace(name) == tm {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				channel.TestingModel = nil
+			}
+		}
+	}
+	keys := strings.Split(channel.Key, "\n")
+	channels := make([]model.Channel, 0, len(keys))
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		localChannel := *channel
+		localChannel.Key = key
+		// Auto-populate default BaseURL on creation if blank and default exists
+		if (localChannel.BaseURL == nil || *localChannel.BaseURL == "") && localChannel.Type >= 0 {
+			// Defensive bounds check against channeltype.ChannelBaseURLs
+			if localChannel.Type < len(channeltype.ChannelBaseURLs) {
+				def := channeltype.ChannelBaseURLs[localChannel.Type]
+				if strings.TrimSpace(def) != "" {
+					v := strings.TrimRight(def, "/")
+					localChannel.BaseURL = &v
+				}
+			}
+		}
+		channels = append(channels, localChannel)
+	}
+	err = model.BatchInsertChannels(channels)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
+}
+
+// DeleteChannel removes the channel identified by the path parameter.
+func DeleteChannel(c *gin.Context) {
+	id, _ := strconv.Atoi(c.Param("id"))
+	channel := model.Channel{Id: id}
+	err := channel.Delete()
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
+}
+
+// DeleteDisabledChannel removes all channels currently marked as disabled and returns the affected row count.
+func DeleteDisabledChannel(c *gin.Context) {
+	rows, err := model.DeleteDisabledChannel()
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    rows,
+	})
+}
+
+// UpdateChannel updates the channel configuration or status based on the posted payload.
+func UpdateChannel(c *gin.Context) {
+	statusOnly := c.Query("status_only")
+	channel, toolingRaw, err := bindChannelPayload(c)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -106,85 +366,37 @@ func AddChannel(c *gin.Context) {
 		}
 	}
 
-	channel.CreatedTime = helper.GetTimestamp()
-	keys := strings.Split(channel.Key, "\n")
-	channels := make([]model.Channel, 0, len(keys))
-	for _, key := range keys {
-		if key == "" {
-			continue
+	if statusOnly != "" {
+		// Only update status safely
+		if channel.Id == 0 {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": "Channel id is required"})
+			return
 		}
-		localChannel := channel
-		localChannel.Key = key
-		channels = append(channels, localChannel)
-	}
-	err = model.BatchInsertChannels(channels)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		model.UpdateChannelStatusById(channel.Id, channel.Status)
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
-}
 
-func DeleteChannel(c *gin.Context) {
-	id, _ := strconv.Atoi(c.Param("id"))
-	channel := model.Channel{Id: id}
-	err := channel.Delete()
-	if err != nil {
+	// Disallow empty name on full update
+	if strings.TrimSpace(channel.Name) == "" {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
-}
-
-func DeleteDisabledChannel(c *gin.Context) {
-	rows, err := model.DeleteDisabledChannel()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    rows,
-	})
-	return
-}
-
-func UpdateChannel(c *gin.Context) {
-	channel := model.Channel{}
-	err := c.ShouldBindJSON(&channel)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
+			"message": "Channel name cannot be empty",
 		})
 		return
 	}
 
-	// Validate inference profile ARN map if provided
-	if channel.InferenceProfileArnMap != nil && *channel.InferenceProfileArnMap != "" {
-		err = model.ValidateInferenceProfileArnMapJSON(*channel.InferenceProfileArnMap)
-		if err != nil {
+	if toolingCfg, provided, err := parseToolingConfigPayload(toolingRaw); err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Invalid tooling config: " + err.Error(),
+		})
+		return
+	} else if provided {
+		if err := channel.SetToolingConfig(toolingCfg); err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
-				"message": "Invalid inference profile ARN map: " + err.Error(),
+				"message": "Failed to persist tooling config: " + err.Error(),
 			})
 			return
 		}
@@ -201,11 +413,11 @@ func UpdateChannel(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    channel,
+		"data":    buildChannelResponsePayload(channel),
 	})
-	return
 }
 
+// GetChannelPricing returns the pricing configuration associated with the specified channel.
 func GetChannelPricing(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -230,14 +442,15 @@ func GetChannelPricing(c *gin.Context) {
 
 	// Also get the unified ModelConfigs
 	modelConfigs := channel.GetModelPriceConfigs()
+	tooling := channel.GetToolingConfig()
 
 	// Debug logging to help identify data issues
-	if modelConfigs != nil && len(modelConfigs) > 0 {
+	if len(modelConfigs) > 0 {
 		var modelNames []string
 		for modelName := range modelConfigs {
 			modelNames = append(modelNames, modelName)
 		}
-		logger.Logger.Info(fmt.Sprintf("Channel %d (type %d) returning model configs for models: %v", channel.Id, channel.Type, modelNames))
+		logger.Logger.Info("Channel returning model configs", zap.Int("id", channel.Id), zap.Int("type", channel.Type), zap.Any("models", modelNames))
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -247,11 +460,12 @@ func GetChannelPricing(c *gin.Context) {
 			"model_ratio":      modelRatio,
 			"completion_ratio": completionRatio,
 			"model_configs":    modelConfigs,
+			"tooling":          tooling,
 		},
 	})
-	return
 }
 
+// UpdateChannelPricing replaces the channel pricing configuration using either legacy ratios or the unified model config format.
 func UpdateChannelPricing(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -266,6 +480,7 @@ func UpdateChannelPricing(c *gin.Context) {
 		ModelRatio      map[string]float64                `json:"model_ratio"`
 		CompletionRatio map[string]float64                `json:"completion_ratio"`
 		ModelConfigs    map[string]model.ModelConfigLocal `json:"model_configs"`
+		Tooling         json.RawMessage                   `json:"tooling"`
 	}
 
 	err = c.ShouldBindJSON(&request)
@@ -287,7 +502,7 @@ func UpdateChannelPricing(c *gin.Context) {
 	}
 
 	// Handle both old format (separate model_ratio and completion_ratio) and new format (unified model_configs)
-	if request.ModelConfigs != nil && len(request.ModelConfigs) > 0 {
+	if len(request.ModelConfigs) > 0 {
 		// New unified format - preferred approach
 		err = channel.SetModelPriceConfigs(request.ModelConfigs)
 		if err != nil {
@@ -297,21 +512,17 @@ func UpdateChannelPricing(c *gin.Context) {
 			})
 			return
 		}
-	} else if (request.ModelRatio != nil && len(request.ModelRatio) > 0) || (request.CompletionRatio != nil && len(request.CompletionRatio) > 0) {
+	} else if len(request.ModelRatio) > 0 || len(request.CompletionRatio) > 0 {
 		// Old format - convert to unified format automatically
 		modelConfigs := make(map[string]model.ModelConfigLocal)
 
 		// Collect all model names from both ratios
 		allModelNames := make(map[string]bool)
-		if request.ModelRatio != nil {
-			for modelName := range request.ModelRatio {
-				allModelNames[modelName] = true
-			}
+		for modelName := range request.ModelRatio {
+			allModelNames[modelName] = true
 		}
-		if request.CompletionRatio != nil {
-			for modelName := range request.CompletionRatio {
-				allModelNames[modelName] = true
-			}
+		for modelName := range request.CompletionRatio {
+			allModelNames[modelName] = true
 		}
 
 		// Create ModelPriceLocal entries for each model
@@ -347,6 +558,22 @@ func UpdateChannelPricing(c *gin.Context) {
 		}
 	}
 
+	if toolingCfg, provided, err := parseToolingConfigPayload(request.Tooling); err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "Invalid tooling config: " + err.Error(),
+		})
+		return
+	} else if provided {
+		if err := channel.SetToolingConfig(toolingCfg); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "Failed to set tooling config: " + err.Error(),
+			})
+			return
+		}
+	}
+
 	err = channel.Update()
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -360,9 +587,9 @@ func UpdateChannelPricing(c *gin.Context) {
 		"success": true,
 		"message": "",
 	})
-	return
 }
 
+// GetChannelDefaultPricing returns adapter-provided default pricing metadata for the supplied channel type.
 func GetChannelDefaultPricing(c *gin.Context) {
 	channelType, err := strconv.Atoi(c.Query("type"))
 	if err != nil {
@@ -373,26 +600,29 @@ func GetChannelDefaultPricing(c *gin.Context) {
 		return
 	}
 
-	var defaultPricing map[string]adaptor.ModelConfig
+	var (
+		defaultPricing  map[string]adaptor.ModelConfig
+		providerAdaptor adaptor.Adaptor
+	)
 
-	// For Custom channels and OpenAI-compatible channels, use global pricing from all adapters
-	// This gives users access to pricing for all supported models
-	if channelType == channeltype.Custom || channelType == channeltype.OpenAICompatible {
+	// OpenAI-compatible channels use global pricing so operators can mix models from
+	// multiple providers without defining per-channel price maps.
+	if channeltype.IsOpenAICompatible(channelType) {
 		// Use global pricing manager to get pricing from all adapters
 		defaultPricing = pricing.GetGlobalModelPricing()
 	} else {
 		// For specific channel types, use their adapter's default pricing
 		// Convert channel type to API type first
 		apiType := channeltype.ToAPIType(channelType)
-		adaptor := relay.GetAdaptor(apiType)
-		if adaptor == nil {
+		providerAdaptor = relay.GetAdaptor(apiType)
+		if providerAdaptor == nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": "Unsupported channel type",
 			})
 			return
 		}
-		defaultPricing = adaptor.GetDefaultModelPricing()
+		defaultPricing = providerAdaptor.GetDefaultModelPricing()
 	}
 
 	// Separate model ratios and completion ratios for UI compatibility
@@ -405,13 +635,30 @@ func GetChannelDefaultPricing(c *gin.Context) {
 		completionRatios[model] = price.CompletionRatio
 	}
 
-	// Create unified model configs format
+	// Create unified model configs format without tooling metadata
 	modelConfigs := make(map[string]model.ModelConfigLocal)
 	for modelName, price := range defaultPricing {
 		modelConfigs[modelName] = model.ModelConfigLocal{
 			Ratio:           price.Ratio,
 			CompletionRatio: price.CompletionRatio,
 			MaxTokens:       price.MaxTokens,
+			Video:           convertAdaptorVideoPricing(price.Video),
+		}
+	}
+
+	var toolingConfigJSON string
+	if toolingProvider, ok := providerAdaptor.(adaptor.ToolingDefaultsProvider); ok {
+		tooling := convertAdaptorTooling(toolingProvider.DefaultToolingConfig())
+		if tooling != nil {
+			data, err := json.Marshal(tooling)
+			if err != nil {
+				c.JSON(http.StatusOK, gin.H{
+					"success": false,
+					"message": "Failed to serialize tooling config: " + err.Error(),
+				})
+				return
+			}
+			toolingConfigJSON = string(data)
 		}
 	}
 
@@ -450,6 +697,32 @@ func GetChannelDefaultPricing(c *gin.Context) {
 			"model_ratio":      string(modelRatioJSON),
 			"completion_ratio": string(completionRatioJSON),
 			"model_configs":    string(modelConfigsJSON),
+			"tooling":          toolingConfigJSON,
 		},
 	})
+}
+
+// convertAdaptorTooling translates provider default tooling metadata into the
+// channel-scoped DTO representation used by persistence and API responses.
+func convertAdaptorTooling(cfg adaptor.ChannelToolConfig) *model.ChannelToolingConfig {
+	if len(cfg.Whitelist) == 0 && len(cfg.Pricing) == 0 {
+		return nil
+	}
+	tooling := &model.ChannelToolingConfig{}
+	if len(cfg.Whitelist) > 0 {
+		tooling.Whitelist = append([]string(nil), cfg.Whitelist...)
+	}
+	if len(cfg.Pricing) > 0 {
+		tooling.Pricing = make(map[string]model.ToolPricingLocal, len(cfg.Pricing))
+		for tool, price := range cfg.Pricing {
+			tooling.Pricing[tool] = model.ToolPricingLocal{
+				UsdPerCall:   price.UsdPerCall,
+				QuotaPerCall: price.QuotaPerCall,
+			}
+		}
+	}
+	if len(tooling.Whitelist) == 0 && len(tooling.Pricing) == 0 {
+		return nil
+	}
+	return tooling
 }

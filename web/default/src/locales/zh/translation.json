@@ -71,8 +71,14 @@
       "priority_tip": "渠道选择优先级，越高越优先",
       "select_test_model": "请选择测试模型",
       "click_to_update": "点击更新",
-      "balance_not_supported": "-"
+      "balance_not_supported": "不支持",
+      "balance_unknown": "余额未知"
     },
+    "test": "测试",
+    "disable": "禁用",
+    "enable": "启用",
+    "pricing": "定价",
+    "update_balance": "更新余额",
     "buttons": {
       "test": "测试",
       "delete": "删除",
@@ -214,6 +220,10 @@
       "status_depleted": "已耗尽",
       "status_unknown": "未知状态"
     },
+    "copy": "复制",
+    "disable": "禁用",
+    "enable": "启用",
+    "delete_confirm": "确认删除此令牌？",
     "buttons": {
       "copy": "复制",
       "chat": "聊天",
@@ -281,7 +291,13 @@
       "display": "等价金额：${{amount}}",
       "display_short": "${{amount}}",
       "unit": "$"
-    }
+    },
+    "edit": "编辑",
+    "delete": "删除",
+    "enable": "启用",
+    "disable": "禁用",
+    "test": "测试",
+    "unknown": "未知"
   },
   "redemption": {
     "title": "兑换管理",
@@ -346,7 +362,8 @@
       "usage": "消费",
       "admin": "管理",
       "system": "系统",
-      "test": "测试"
+      "test": "测试",
+      "unknown": "未知类型"
     },
     "table": {
       "time": "时间",
@@ -367,7 +384,10 @@
       "completion_tokens": "补全消耗",
       "quota": "额度",
       "latency": "Latency",
-      "detail": "详情"
+      "detail": "详情",
+      "unknown_user": "未知用户",
+      "no_details": "无详情",
+      "token": "令牌"
     },
     "buttons": {
       "query": "操作",
@@ -422,6 +442,8 @@
       "remaining_quota": "剩余额度",
       "used_quota": "已用额度",
       "request_count": "请求次数",
+      "role": "角色",
+      "status": "状态",
       "role_types": {
         "normal": "普通用户",
         "admin": "管理员",
@@ -433,6 +455,14 @@
         "banned": "已封禁",
         "unknown": "未知状态"
       },
+      "status": {
+        "active": "已激活",
+        "banned": "已封禁",
+        "pending": "待激活",
+        "unknown": "未知状态",
+        "enabled": "已启用",
+        "disabled": "已禁用"
+      },
       "sort": {
         "default": "默认排序",
         "by_quota": "按剩余额度排序",
@@ -441,6 +471,11 @@
       },
       "sort_by": "排序方式"
     },
+    "top_up": "充值",
+    "ban": "封禁",
+    "unban": "解封",
+    "disable_confirm": "确认禁用此用户？",
+    "enable_confirm": "确认启用此用户？",
     "buttons": {
       "add": "添加新的用户",
       "delete": "删除",
@@ -449,7 +484,8 @@
       "disable": "禁用",
       "edit": "编辑",
       "promote": "提升",
-      "demote": "降级"
+      "demote": "降级",
+      "confirm_delete": "确认删除"
     }
   },
   "dashboard": {

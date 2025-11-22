@@ -11,15 +11,15 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
+	gmw "github.com/Laisky/gin-middlewares/v7"
+	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/relay/adaptor"
 	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing/ratio"
 	"github.com/songquanpeng/one-api/relay/meta"
 	"github.com/songquanpeng/one-api/relay/model"
 	"github.com/songquanpeng/one-api/relay/relaymode"
@@ -260,7 +260,7 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 	for _, tool := range request.Tools {
 		openaiTool := model.Tool{
 			Type: "function",
-			Function: model.Function{
+			Function: &model.Function{
 				Name:        tool.Name,
 				Description: tool.Description,
 			},
@@ -308,7 +308,10 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Request, meta *me
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, meta *meta.Meta, requestBody io.Reader) (*http.Response, error) {
-	logger.Logger.Info("send request to replicate")
+	gmw.GetLogger(c).Info("send request to replicate",
+		zap.String("model", meta.OriginModelName),
+		zap.Int("mode", meta.Mode),
+	)
 	return adaptor.DoRequestHelper(a, c, meta, requestBody)
 }
 
@@ -345,8 +348,8 @@ func (a *Adaptor) GetModelRatio(modelName string) float64 {
 	if price, exists := pricing[modelName]; exists {
 		return price.Ratio
 	}
-	// Default Replicate pricing (image generation) - use proper image pricing unit
-	return (0.05 / 0.002) * ratio.ImageUsdPerPic // Default $0.05 per image
+	// Default Replicate pricing (image generation) - no per-token price by default
+	return 0
 }
 
 func (a *Adaptor) GetCompletionRatio(modelName string) float64 {
@@ -356,4 +359,9 @@ func (a *Adaptor) GetCompletionRatio(modelName string) float64 {
 	}
 	// Default completion ratio for Replicate
 	return 1.0
+}
+
+// DefaultToolingConfig returns Replicate tooling defaults (no separate tooling fees documented).
+func (a *Adaptor) DefaultToolingConfig() adaptor.ChannelToolConfig {
+	return ReplicateToolingDefaults
 }

@@ -11,12 +11,17 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/songquanpeng/one-api/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/songquanpeng/one-api/common/ctxkey"
+	"github.com/songquanpeng/one-api/model"
 )
 
 func TestGetAllLogs_SortingValidation(t *testing.T) {
+	// initialize databases to avoid nil LOG_DB panics
+	model.InitDB()
+	model.InitLogDB()
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.GET("/api/log/", GetAllLogs)
@@ -92,7 +97,7 @@ func TestGetAllLogs_SortingValidation(t *testing.T) {
 			assert.Equal(t, tt.expectedStatus, w.Code)
 
 			if tt.expectedError != "" {
-				var response map[string]interface{}
+				var response map[string]any
 				err := json.Unmarshal(w.Body.Bytes(), &response)
 				require.NoError(t, err)
 
@@ -108,10 +113,44 @@ func TestGetAllLogs_SortingValidation(t *testing.T) {
 	}
 }
 
-func TestGetUserLogs_SortingValidation(t *testing.T) {
+func TestGetAllLogs_SortFallbackParams(t *testing.T) {
+	model.InitDB()
+	model.InitLogDB()
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.GET("/api/log/self", GetUserLogs)
+	router.GET("/api/log/", GetAllLogs)
+
+	params := url.Values{}
+	// Use new frontend style params 'sort' & 'order' only
+	params.Add("sort", "quota")
+	params.Add("order", "asc")
+	params.Add("start_timestamp", strconv.FormatInt(time.Now().Add(-24*time.Hour).Unix(), 10))
+	params.Add("end_timestamp", strconv.FormatInt(time.Now().Unix(), 10))
+	params.Add("p", "0")
+	params.Add("size", "5")
+
+	req := httptest.NewRequest("GET", "/api/log/?"+params.Encode(), nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	// Response should be JSON with success field
+	var response map[string]any
+	err := json.Unmarshal(w.Body.Bytes(), &response)
+	require.NoError(t, err)
+	_, ok := response["success"]
+	assert.True(t, ok)
+}
+
+func TestGetUserLogs_SortingValidation(t *testing.T) {
+	model.InitDB()
+	model.InitLogDB()
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/api/log/self", func(c *gin.Context) {
+		c.Set(ctxkey.Id, 1) // inject test user id
+		GetUserLogs(c)
+	})
 
 	tests := []struct {
 		name           string
@@ -159,7 +198,7 @@ func TestGetUserLogs_SortingValidation(t *testing.T) {
 			assert.Equal(t, tt.expectedStatus, w.Code)
 
 			if tt.expectedError != "" {
-				var response map[string]interface{}
+				var response map[string]any
 				err := json.Unmarshal(w.Body.Bytes(), &response)
 				require.NoError(t, err)
 
@@ -277,7 +316,7 @@ func BenchmarkGetLogOrderClause(b *testing.B) {
 
 	for _, tc := range testCases {
 		b.Run(fmt.Sprintf("%s_%s", tc.sortBy, tc.sortOrder), func(b *testing.B) {
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				model.GetLogOrderClause(tc.sortBy, tc.sortOrder)
 			}
 		})
