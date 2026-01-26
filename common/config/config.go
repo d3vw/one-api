@@ -113,6 +113,14 @@ var (
 	// Default: 100
 	// Range: positive integer
 	MaxItemsPerPage = env.Int("MAX_ITEMS_PER_PAGE", 100)
+
+	// TokenTransactionsMaxHistory caps the maximum number of historical
+	// transactions retrievable for a token via the API.
+	//
+	// Environment variable: TOKEN_TRANSACTIONS_MAX_HISTORY
+	// Default: 1000
+	// Range: positive integer
+	TokenTransactionsMaxHistory = env.Int("TOKEN_TRANSACTIONS_MAX_HISTORY", 1000)
 )
 
 // =============================================================================
@@ -621,6 +629,20 @@ var (
 	// Example: "http://proxy.example.com:8080"
 	RelayProxy = env.String("RELAY_PROXY", "")
 
+	// MCPMaxToolRounds bounds how many MCP tool execution rounds are allowed per request.
+	//
+	// Environment variable: MCP_MAX_TOOL_ROUNDS
+	// Default: 10
+	// Unit: rounds
+	MCPMaxToolRounds = env.Int("MCP_MAX_TOOL_ROUNDS", 10)
+
+	// MCPToolCallTimeoutSec limits how long one-api will wait for a single MCP tool call.
+	//
+	// Environment variable: MCP_TOOL_CALL_TIMEOUT
+	// Default: 60 seconds
+	// Unit: seconds
+	MCPToolCallTimeoutSec = env.Int("MCP_TOOL_CALL_TIMEOUT", 60)
+
 	// UserContentRequestProxy provides an HTTP proxy when fetching user-supplied
 	// assets like external images. Separate from relay proxy for security isolation.
 	//
@@ -733,6 +755,56 @@ var (
 	// Environment variable: METRIC_FAIL_CHAN_SIZE
 	// Default: 128
 	MetricFailChanSize = env.Int("METRIC_FAIL_CHAN_SIZE", 128)
+)
+
+// =============================================================================
+// OPEN TELEMETRY
+// =============================================================================
+// Settings for exporting traces and metrics to an OpenTelemetry collector.
+// When enabled, the application will create OTLP HTTP exporters for traces
+// and metrics and attach middleware/instrumentation across Gin and GORM.
+
+var (
+	// OpenTelemetryEnabled toggles OpenTelemetry tracing and metrics export.
+	// When true, OTLP exporters are initialized using the settings below.
+	//
+	// Environment variable: OTEL_ENABLED
+	// Default: false
+	OpenTelemetryEnabled = env.Bool("OTEL_ENABLED", false)
+
+	// OpenTelemetryEndpoint sets the OTLP collector host:port for both traces
+	// and metrics. Accepts host:port without scheme (e.g., "localhost:4318").
+	//
+	// Environment variable: OTEL_EXPORTER_OTLP_ENDPOINT
+	// Default: ""
+	// Example: "100.97.108.34:4318"
+	OpenTelemetryEndpoint = func() string {
+		endpoint := strings.TrimSpace(env.String("OTEL_EXPORTER_OTLP_ENDPOINT", ""))
+		endpoint = strings.TrimPrefix(endpoint, "http://")
+		endpoint = strings.TrimPrefix(endpoint, "https://")
+		return endpoint
+	}()
+
+	// OpenTelemetryInsecure determines whether the OTLP exporters should skip
+	// TLS. Set to true for plain HTTP collectors (common for internal clusters).
+	//
+	// Environment variable: OTEL_EXPORTER_OTLP_INSECURE
+	// Default: true
+	OpenTelemetryInsecure = env.Bool("OTEL_EXPORTER_OTLP_INSECURE", true)
+
+	// OpenTelemetryServiceName labels emitted telemetry with the logical
+	// service identifier. This appears in tracing backends and metrics UIs.
+	//
+	// Environment variable: OTEL_SERVICE_NAME
+	// Default: "one-api"
+	OpenTelemetryServiceName = strings.TrimSpace(env.String("OTEL_SERVICE_NAME", "one-api"))
+
+	// OpenTelemetryEnvironment labels telemetry with the deployment environment
+	// (e.g., production, staging). Useful for filtering dashboards.
+	//
+	// Environment variable: OTEL_ENVIRONMENT
+	// Default: "debug"
+	OpenTelemetryEnvironment = strings.TrimSpace(env.String("OTEL_ENVIRONMENT", "debug"))
 )
 
 // =============================================================================

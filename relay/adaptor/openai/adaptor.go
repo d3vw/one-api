@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Laisky/errors/v2"
@@ -271,14 +272,47 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 }
 
 // isModelSupportedReasoning checks if the model supports reasoning features
-func isModelSupportedReasoning(modelName string) bool {
-	switch {
-	case strings.HasPrefix(modelName, "o"),
-		strings.HasPrefix(modelName, "gpt-5") && !strings.HasPrefix(modelName, "gpt-5-chat"):
-		return true
-	default:
-		return false
+// extractGptVersion returns the numeric GPT major/minor version if present in the model name.
+// It expects normalized lowercase model names and only parses names starting with "gpt-".
+func extractGptVersion(modelName string) (float64, bool) {
+	lower := normalizedModelName(modelName)
+	if !strings.HasPrefix(lower, "gpt-") {
+		return 0, false
 	}
+
+	remainder := strings.TrimPrefix(lower, "gpt-")
+	cutIdx := strings.IndexFunc(remainder, func(r rune) bool {
+		return !(r == '.' || (r >= '0' && r <= '9'))
+	})
+	if cutIdx == 0 {
+		return 0, false
+	}
+	if cutIdx > 0 {
+		remainder = remainder[:cutIdx]
+	}
+
+	version, err := strconv.ParseFloat(remainder, 64)
+	if err != nil {
+		return 0, false
+	}
+
+	return version, true
+}
+
+func isModelSupportedReasoning(modelName string) bool {
+	lower := normalizedModelName(modelName)
+	if strings.HasPrefix(lower, "o") {
+		return true
+	}
+
+	if version, ok := extractGptVersion(lower); ok && version >= 5 {
+		if strings.HasPrefix(lower, "gpt-5-chat-latest") || lower == "gpt-5-chat" {
+			return false
+		}
+		return true
+	}
+
+	return false
 }
 
 // isWebSearchModel returns true when the upstream OpenAI model uses the web search surface
@@ -291,18 +325,22 @@ func isDeepResearchModel(modelName string) bool {
 	return strings.Contains(modelName, "deep-research")
 }
 
+// isMediumOnlyReasoningModel returns true if the model only supports medium reasoning effort,
+// not support high.
 func isMediumOnlyReasoningModel(modelName string) bool {
-	lower := strings.ToLower(strings.TrimSpace(modelName))
+	lower := normalizedModelName(modelName)
 	if lower == "" {
 		return false
 	}
 
-	if strings.Contains(lower, "gpt-5.1-chat") {
+	if strings.HasPrefix(lower, "o") {
 		return true
 	}
 
-	if strings.HasPrefix(lower, "o") {
-		return true
+	if version, ok := extractGptVersion(lower); ok && version >= 5 {
+		if strings.Contains(lower, "-chat") {
+			return true
+		}
 	}
 
 	return false
@@ -310,13 +348,16 @@ func isMediumOnlyReasoningModel(modelName string) bool {
 
 // defaultReasoningEffortForModel returns the default reasoning effort level for the given model.
 func defaultReasoningEffortForModel(modelName string) string {
-	switch {
-	case isDeepResearchModel(modelName),
-		isMediumOnlyReasoningModel(modelName):
-		return "medium"
-	default:
-		return "high"
-	}
+	// some models do not support high reasoning effort, default to medium
+	return "medium"
+
+	// switch {
+	// case isDeepResearchModel(modelName),
+	// 	isMediumOnlyReasoningModel(modelName):
+	// 	return "medium"
+	// default:
+	// 	return "high"
+	// }
 }
 
 func isReasoningEffortAllowedForModel(modelName, effort string) bool {
@@ -514,9 +555,10 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 	if meta != nil {
 		channelType = meta.ChannelType
 	}
+	supportsReasoning := isModelSupportedReasoning(actualModel)
 
 	// o1/o3/o4/gpt-5 do not support system prompt/temperature variations
-	if isModelSupportedReasoning(actualModel) {
+	if supportsReasoning {
 		targetsResponseAPI := meta.Mode == relaymode.ResponseAPI ||
 			(meta.ChannelType == channeltype.OpenAI && !IsModelsOnlySupportedByChatCompletionAPI(actualModel))
 
@@ -539,6 +581,8 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 
 			return
 		}(request.Messages)
+	} else {
+		request.ReasoningEffort = nil
 	}
 
 	// web search models do not support system prompt/max_tokens/temperature overrides
@@ -749,6 +793,123 @@ func toDataURL(url string) (string, error) {
 	return fmt.Sprintf("data:%s;base64,%s", mime, data), nil
 }
 
+// recordWebSearchPreviewInvocation infers at least one web search tool call for
+// OpenAI chat completion requests using search-preview models when upstream
+// responses omit invocation counts. It skips recording when upstream already
+// provided web search counts to avoid double billing.
+func recordWebSearchPreviewInvocation(c *gin.Context, metaInfo *meta.Meta) {
+	if c == nil || metaInfo == nil {
+		return
+	}
+
+	if metaInfo.ChannelType != channeltype.OpenAI || metaInfo.Mode != relaymode.ChatCompletions {
+		return
+	}
+
+	modelName := strings.ToLower(strings.TrimSpace(metaInfo.ActualModelName))
+	if modelName == "" || !isWebSearchModel(modelName) {
+		return
+	}
+
+	if hasRecordedWebSearchCount(c) {
+		return
+	}
+
+	toolName := "web_search_preview_non_reasoning"
+	if isModelSupportedReasoning(modelName) {
+		toolName = "web_search_preview_reasoning"
+	}
+
+	counts := normalizeToolInvocationCounts(c)
+	counts[toolName]++
+	c.Set(ctxkey.ToolInvocationCounts, counts)
+
+	gmw.GetLogger(c).Debug("recorded implicit web search preview call",
+		zap.String("model", modelName),
+		zap.String("tool", toolName),
+		zap.Int("count", counts[toolName]),
+	)
+}
+
+// hasRecordedWebSearchCount reports whether the context already carries any web
+// search invocation counters, either from explicit upstream metadata or prior
+// bookkeeping.
+func hasRecordedWebSearchCount(c *gin.Context) bool {
+	if raw, ok := c.Get(ctxkey.WebSearchCallCount); ok {
+		if intFromAny(raw) > 0 {
+			return true
+		}
+	}
+
+	if raw, ok := c.Get(ctxkey.ToolInvocationCounts); ok {
+		existing := normalizeToolInvocationCountsFromRaw(raw)
+		if existing["web_search"] > 0 || existing["web_search_preview_reasoning"] > 0 || existing["web_search_preview_non_reasoning"] > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// normalizeToolInvocationCounts merges any pre-existing invocation counters on
+// the context into a lowercase map so additional counts can be appended safely.
+func normalizeToolInvocationCounts(c *gin.Context) map[string]int {
+	counts := make(map[string]int)
+	if raw, ok := c.Get(ctxkey.ToolInvocationCounts); ok {
+		mergeToolInvocationCounts(counts, raw)
+	}
+	return counts
+}
+
+// normalizeToolInvocationCountsFromRaw converts a raw invocation counter map to
+// a normalized lowercase map without mutating the source.
+func normalizeToolInvocationCountsFromRaw(raw any) map[string]int {
+	counts := make(map[string]int)
+	mergeToolInvocationCounts(counts, raw)
+	return counts
+}
+
+// mergeToolInvocationCounts accumulates invocation counters of varying numeric
+// types into the destination map, lowercasing tool identifiers.
+func mergeToolInvocationCounts(dst map[string]int, raw any) {
+	switch typed := raw.(type) {
+	case map[string]int:
+		for name, count := range typed {
+			dst[strings.ToLower(strings.TrimSpace(name))] += count
+		}
+	case map[string]int64:
+		for name, count := range typed {
+			dst[strings.ToLower(strings.TrimSpace(name))] += int(count)
+		}
+	case map[string]float64:
+		for name, count := range typed {
+			dst[strings.ToLower(strings.TrimSpace(name))] += int(count)
+		}
+	case map[string]any:
+		for name, count := range typed {
+			dst[strings.ToLower(strings.TrimSpace(name))] += intFromAny(count)
+		}
+	}
+}
+
+// intFromAny safely converts supported numeric representations to int.
+func intFromAny(value any) int {
+	switch v := value.(type) {
+	case int:
+		return v
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case float32:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
 func (a *Adaptor) DoRequest(c *gin.Context,
 	meta *meta.Meta,
 	requestBody io.Reader) (*http.Response, error) {
@@ -852,6 +1013,8 @@ func (a *Adaptor) DoResponse(c *gin.Context,
 			err, usage = Handler(c, resp, meta.PromptTokens, meta.ActualModelName)
 		}
 	}
+
+	recordWebSearchPreviewInvocation(c, meta)
 
 	// Handle Claude Messages response conversion
 	// Streaming conversions are handled inline; do not re-read an already drained body.

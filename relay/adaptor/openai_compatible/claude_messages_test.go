@@ -20,6 +20,7 @@ import (
 )
 
 func TestConvertClaudeRequest_ToOpenAI(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -89,6 +90,7 @@ func TestConvertClaudeRequest_ToOpenAI(t *testing.T) {
 }
 
 func TestConvertClaudeRequest_ToolResultWithFollowupText(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -137,6 +139,7 @@ func TestConvertClaudeRequest_ToolResultWithFollowupText(t *testing.T) {
 }
 
 func TestHandleClaudeMessagesResponse_NonStream_ConvertedResponse(t *testing.T) {
+	t.Parallel()
 	// Validate the handler path where the adaptor provides a converted response (stored in context)
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -181,6 +184,7 @@ func TestHandleClaudeMessagesResponse_NonStream_ConvertedResponse(t *testing.T) 
 }
 
 func TestHandler_NonStream_ComputeUsageFromContent(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -200,6 +204,7 @@ func TestHandler_NonStream_ComputeUsageFromContent(t *testing.T) {
 }
 
 func TestConvertClaudeRequest_StructuredToolPromoted(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -259,6 +264,7 @@ func TestConvertClaudeRequest_StructuredToolPromoted(t *testing.T) {
 }
 
 func TestConvertClaudeRequest_StructuredPromotionDisabledForDeepSeek(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -306,7 +312,61 @@ func TestConvertClaudeRequest_StructuredPromotionDisabledForDeepSeek(t *testing.
 	require.NotEmpty(t, converted.Tools)
 }
 
+func TestConvertClaudeRequest_StructuredPromotionEnabledForAzureGPT5(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	meta.Set2Context(c, &meta.Meta{ChannelType: channeltype.Azure, ActualModelName: "gpt-5-nano"})
+
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"topic":      map[string]any{"type": "string"},
+			"confidence": map[string]any{"type": "number"},
+		},
+		"required": []any{"topic", "confidence"},
+	}
+	schema["additionalProperties"] = false
+
+	req := &relaymodel.ClaudeRequest{
+		Model:     "gpt-5-nano",
+		MaxTokens: 256,
+		Messages: []relaymodel.ClaudeMessage{
+			{
+				Role: "user",
+				Content: []any{
+					map[string]any{"type": "text", "text": "Provide structured topic and confidence JSON."},
+				},
+			},
+		},
+		Tools: []relaymodel.ClaudeTool{
+			{
+				Name:        "topic_classifier",
+				Description: "Return structured topic and confidence data",
+				InputSchema: schema,
+			},
+		},
+		ToolChoice: map[string]any{"type": "tool", "name": "topic_classifier"},
+	}
+
+	convertedAny, err := ConvertClaudeRequest(c, req)
+	require.NoError(t, err)
+	converted, ok := convertedAny.(*relaymodel.GeneralOpenAIRequest)
+	require.True(t, ok)
+
+	require.NotNil(t, converted.ResponseFormat)
+	require.NotNil(t, converted.ResponseFormat.JsonSchema)
+	assert.Equal(t, "json_schema", converted.ResponseFormat.Type)
+	assert.Equal(t, "topic_classifier", converted.ResponseFormat.JsonSchema.Name)
+	assert.Equal(t, schema, converted.ResponseFormat.JsonSchema.Schema)
+	assert.Nil(t, converted.ToolChoice)
+	assert.Empty(t, converted.Tools)
+}
+
 func TestConvertClaudeRequest_ToolNotPromoted(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)

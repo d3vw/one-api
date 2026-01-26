@@ -1,46 +1,25 @@
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { EnhancedDataTable } from "@/components/ui/enhanced-data-table";
-import { ResponsiveActionGroup } from "@/components/ui/responsive-action-group";
-import { ResponsivePageContainer } from "@/components/ui/responsive-container";
-import { type SearchOption } from "@/components/ui/searchable-dropdown";
-import { TimestampDisplay } from "@/components/ui/timestamp";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { usePageSize, STORAGE_KEYS } from "@/hooks/usePersistentState";
-import { useResponsive } from "@/hooks/useResponsive";
-import { api } from "@/lib/api";
-import { useAuthStore } from "@/lib/stores/auth";
-import { cn, renderQuota } from "@/lib/utils";
-import type { ColumnDef } from "@tanstack/react-table";
-import {
-  Ban,
-  Check,
-  CheckCircle,
-  Copy,
-  Eye,
-  EyeOff,
-  Plus,
-  Settings,
-  Trash2,
-} from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
-import { useNavigate, useSearchParams } from "react-router-dom";
-import { useClipboardManager } from "./useClipboardManager";
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { EnhancedDataTable } from '@/components/ui/enhanced-data-table';
+import { ListActionButton } from '@/components/ui/list-action-button';
+import { ResponsiveActionGroup } from '@/components/ui/responsive-action-group';
+import { ResponsivePageContainer } from '@/components/ui/responsive-container';
+import { type SearchOption } from '@/components/ui/searchable-dropdown';
+import { TimestampDisplay } from '@/components/ui/timestamp';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { STORAGE_KEYS, usePageSize } from '@/hooks/usePersistentState';
+import { useResponsive } from '@/hooks/useResponsive';
+import { api } from '@/lib/api';
+import { useAuthStore } from '@/lib/stores/auth';
+import { cn, renderQuota } from '@/lib/utils';
+import type { ColumnDef } from '@tanstack/react-table';
+import { Ban, Check, CheckCircle, Copy, Eye, EyeOff, Plus, Settings, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useClipboardManager } from './useClipboardManager';
 
 export interface Token {
   id: number;
@@ -65,10 +44,7 @@ const TOKEN_STATUS = {
   EXHAUSTED: 4,
 } as const;
 
-export const shouldHighlightTokenQuota = (
-  token: Token,
-  userQuota: number | null
-): boolean => {
+export const shouldHighlightTokenQuota = (token: Token, userQuota: number | null): boolean => {
   if (userQuota === null || userQuota < 0) {
     return false;
   }
@@ -88,35 +64,26 @@ export function TokensPage() {
   const userQuota = useAuthStore((state) => state.user?.quota ?? null);
   const { t } = useTranslation();
   const tr = useCallback(
-    (key: string, defaultValue: string, options?: Record<string, unknown>) =>
-      t(`tokens.page.${key}`, { defaultValue, ...options }),
+    (key: string, defaultValue: string, options?: Record<string, unknown>) => t(`tokens.page.${key}`, { defaultValue, ...options }),
     [t]
   );
   const [data, setData] = useState<Token[]>([]);
   const [loading, setLoading] = useState(false);
-  const [pageIndex, setPageIndex] = useState(
-    Math.max(0, parseInt(searchParams.get("p") || "1") - 1)
-  );
+  const [pageIndex, setPageIndex] = useState(Math.max(0, parseInt(searchParams.get('p') || '1') - 1));
   const [pageSize, setPageSize] = usePageSize(STORAGE_KEYS.PAGE_SIZE);
   const [total, setTotal] = useState(0);
-  const [searchKeyword, setSearchKeyword] = useState("");
+  const [searchKeyword, setSearchKeyword] = useState('');
   const [searchOptions, setSearchOptions] = useState<SearchOption[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
-  const [sortBy, setSortBy] = useState("id");
-  const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
+  const [sortBy, setSortBy] = useState('id');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const initializedRef = useRef(false);
   const [showKeys, setShowKeys] = useState<Record<number, boolean>>({});
-  const {
-    copiedTokens,
-    manualCopyToken,
-    handleCopySuccess,
-    handleCopyFailure,
-    clearManualCopyToken,
-  } = useClipboardManager();
+  const { copiedTokens, manualCopyToken, handleCopySuccess, handleCopyFailure, clearManualCopyToken } = useClipboardManager();
   const formatQuotaLabel = useCallback(
     (quota: number, unlimited = false) => {
       if (unlimited) {
-        return tr("quota.unlimited", "Unlimited");
+        return tr('quota.unlimited', 'Unlimited');
       }
       return renderQuota(quota);
     },
@@ -128,44 +95,36 @@ export function TokensPage() {
         case TOKEN_STATUS.ENABLED:
           return (
             <Badge variant="default" className="bg-green-100 text-green-800">
-              {tr("status.enabled", "Enabled")}
+              {tr('status.enabled', 'Enabled')}
             </Badge>
           );
         case TOKEN_STATUS.DISABLED:
           return (
             <Badge variant="secondary" className="bg-gray-100 text-gray-800">
-              {tr("status.disabled", "Disabled")}
+              {tr('status.disabled', 'Disabled')}
             </Badge>
           );
         case TOKEN_STATUS.EXPIRED:
           return (
             <Badge variant="destructive" className="bg-red-100 text-red-800">
-              {tr("status.expired", "Expired")}
+              {tr('status.expired', 'Expired')}
             </Badge>
           );
         case TOKEN_STATUS.EXHAUSTED:
           return (
-            <Badge
-              variant="destructive"
-              className="bg-yellow-100 text-yellow-800"
-            >
-              {tr("status.exhausted", "Exhausted")}
+            <Badge variant="destructive" className="bg-yellow-100 text-yellow-800">
+              {tr('status.exhausted', 'Exhausted')}
             </Badge>
           );
         default:
-          return (
-            <Badge variant="outline">{tr("status.unknown", "Unknown")}</Badge>
-          );
+          return <Badge variant="outline">{tr('status.unknown', 'Unknown')}</Badge>;
       }
     },
     [tr]
   );
   const formatTokenLabel = useCallback(
     (token: Token) => {
-      return (
-        token.name ||
-        tr("table.id_placeholder", "(ID {{id}})", { id: token.id })
-      );
+      return token.name || tr('table.id_placeholder', '(ID {{id}})', { id: token.id });
     },
     [tr]
   );
@@ -187,7 +146,7 @@ export function TokensPage() {
         setPageSize(size);
       }
     } catch (error) {
-      console.error("Failed to load tokens:", error);
+      console.error('Failed to load tokens:', error);
       setData([]);
       setTotal(0);
     } finally {
@@ -237,16 +196,11 @@ export function TokensPage() {
             <div className="flex flex-col">
               <div className="font-medium">{formatTokenLabel(token)}</div>
               <div className="text-sm text-muted-foreground flex items-center gap-2 flex-wrap">
-                <span>
-                  {tr("search.id_label", "ID: {{id}}", { id: token.id })}
-                </span>
+                <span>{tr('search.id_label', 'ID: {{id}}', { id: token.id })}</span>
                 {renderStatusBadge(token.status)}
                 <span>
-                  {tr("search.quota_label", "Quota: {{quota}}", {
-                    quota: formatQuotaLabel(
-                      token.remain_quota,
-                      token.unlimited_quota
-                    ),
+                  {tr('search.quota_label', 'Quota: {{quota}}', {
+                    quota: formatQuotaLabel(token.remain_quota, token.unlimited_quota),
                   })}
                 </span>
               </div>
@@ -256,7 +210,7 @@ export function TokensPage() {
         setSearchOptions(options);
       }
     } catch (error) {
-      console.error("Search failed:", error);
+      console.error('Search failed:', error);
       setSearchOptions([]);
     } finally {
       setSearchLoading(false);
@@ -284,27 +238,23 @@ export function TokensPage() {
         setTotal(responseData?.length || 0);
       }
     } catch (error) {
-      console.error("Search failed:", error);
+      console.error('Search failed:', error);
     } finally {
       setLoading(false);
     }
   };
 
-  const manage = async (
-    id: number,
-    action: "enable" | "disable" | "delete"
-  ) => {
+  const manage = async (id: number, action: 'enable' | 'disable' | 'delete') => {
     try {
       let res: any;
-      if (action === "delete") {
+      if (action === 'delete') {
         // Unified API call - complete URL with /api prefix
         res = await api.delete(`/api/token/${id}`);
       } else {
         // Use status_only to avoid overwriting other fields like name/models when toggling status
-        res = await api.put("/api/token/?status_only=1", {
+        res = await api.put('/api/token/?status_only=1', {
           id,
-          status:
-            action === "enable" ? TOKEN_STATUS.ENABLED : TOKEN_STATUS.DISABLED,
+          status: action === 'enable' ? TOKEN_STATUS.ENABLED : TOKEN_STATUS.DISABLED,
         });
       }
 
@@ -330,7 +280,7 @@ export function TokensPage() {
       await navigator.clipboard.writeText(token.key);
       handleCopySuccess(token.id);
     } catch (error) {
-      console.error("Failed to copy to clipboard:", error);
+      console.error('Failed to copy to clipboard:', error);
       handleCopyFailure({ id: token.id, key: token.key });
     }
   };
@@ -343,47 +293,32 @@ export function TokensPage() {
   };
 
   const maskKey = (key: string) => {
-    if (key.length <= 8) return "***";
-    return key.substring(0, 4) + "***" + key.substring(key.length - 4);
+    if (key.length <= 8) return '***';
+    return key.substring(0, 4) + '***' + key.substring(key.length - 4);
   };
 
   const columns: ColumnDef<Token>[] = [
     {
-      accessorKey: "id",
-      header: tr("columns.id", "ID"),
-      cell: ({ row }) => (
-        <span className="font-mono text-sm">{row.original.id}</span>
-      ),
+      accessorKey: 'id',
+      header: tr('columns.id', 'ID'),
+      cell: ({ row }) => <span className="font-mono text-sm">{row.original.id}</span>,
     },
     {
-      accessorKey: "name",
-      header: tr("columns.name", "Name"),
-      cell: ({ row }) => (
-        <div className="font-medium">{formatTokenLabel(row.original)}</div>
-      ),
+      accessorKey: 'name',
+      header: tr('columns.name', 'Name'),
+      cell: ({ row }) => <div className="font-medium">{formatTokenLabel(row.original)}</div>,
     },
     {
-      accessorKey: "key",
-      header: tr("columns.key", "Key"),
+      accessorKey: 'key',
+      header: tr('columns.key', 'Key'),
       cell: ({ row }) => {
         const token = row.original;
         const isVisible = showKeys[token.id];
         return (
           <div className="flex items-center gap-2">
-            <span className="font-mono text-xs">
-              {isVisible ? token.key : maskKey(token.key)}
-            </span>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => toggleKeyVisibility(token.id)}
-              className="h-6 w-6 p-0"
-            >
-              {isVisible ? (
-                <EyeOff className="h-3 w-3" />
-              ) : (
-                <Eye className="h-3 w-3" />
-              )}
+            <span className="font-mono text-xs">{isVisible ? token.key : maskKey(token.key)}</span>
+            <Button variant="ghost" size="sm" onClick={() => toggleKeyVisibility(token.id)} className="h-6 w-6 p-0">
+              {isVisible ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
             </Button>
             <Button
               variant="ghost"
@@ -391,47 +326,33 @@ export function TokensPage() {
               onClick={() => copyToClipboard(token)}
               className="h-6 w-6 p-0"
               disabled={!!copiedTokens[token.id]}
-              title={
-                copiedTokens[token.id]
-                  ? tr("key.copied", "Copied!")
-                  : tr("key.copy", "Copy token")
-              }
+              title={copiedTokens[token.id] ? tr('key.copied', 'Copied!') : tr('key.copy', 'Copy token')}
             >
-              {copiedTokens[token.id] ? (
-                <Check className="h-3 w-3 text-green-600" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
+              {copiedTokens[token.id] ? <Check className="h-3 w-3 text-green-600" /> : <Copy className="h-3 w-3" />}
             </Button>
           </div>
         );
       },
     },
     {
-      accessorKey: "status",
-      header: tr("columns.status", "Status"),
+      accessorKey: 'status',
+      header: tr('columns.status', 'Status'),
       cell: ({ row }) => renderStatusBadge(row.original.status),
     },
     {
-      accessorKey: "remain_quota",
-      header: tr("columns.remaining_quota", "Remaining Quota"),
+      accessorKey: 'remain_quota',
+      header: tr('columns.remaining_quota', 'Remaining Quota'),
       cell: ({ row }) => {
         const token = row.original;
-        const quotaLabel = formatQuotaLabel(
-          token.remain_quota,
-          token.unlimited_quota
-        );
+        const quotaLabel = formatQuotaLabel(token.remain_quota, token.unlimited_quota);
         const highlight = shouldHighlightTokenQuota(token, userQuota);
-        const quotaClasses = cn(
-          "font-mono text-sm",
-          highlight && "text-amber-600 font-semibold"
-        );
+        const quotaClasses = cn('font-mono text-sm', highlight && 'text-amber-600 font-semibold');
 
         if (!highlight) {
           return (
             <span
               className={quotaClasses}
-              title={tr("columns.remaining_title", "Remaining: {{label}}", {
+              title={tr('columns.remaining_title', 'Remaining: {{label}}', {
                 label: quotaLabel,
               })}
             >
@@ -445,7 +366,7 @@ export function TokensPage() {
             <TooltipTrigger asChild>
               <span
                 className={quotaClasses}
-                title={tr("columns.remaining_title", "Remaining: {{label}}", {
+                title={tr('columns.remaining_title', 'Remaining: {{label}}', {
                   label: quotaLabel,
                 })}
               >
@@ -453,22 +374,19 @@ export function TokensPage() {
               </span>
             </TooltipTrigger>
             <TooltipContent>
-              {tr(
-                "columns.remaining_tooltip",
-                "This token retains more quota than your account allocation."
-              )}
+              {tr('columns.remaining_tooltip', 'This token retains more quota than your account allocation.')}
             </TooltipContent>
           </Tooltip>
         );
       },
     },
     {
-      accessorKey: "used_quota",
-      header: tr("columns.used_quota", "Used Quota"),
+      accessorKey: 'used_quota',
+      header: tr('columns.used_quota', 'Used Quota'),
       cell: ({ row }) => (
         <span
           className="font-mono text-sm"
-          title={tr("columns.used_title", "Used: {{label}}", {
+          title={tr('columns.used_title', 'Used: {{label}}', {
             label: formatQuotaLabel(row.original.used_quota),
           })}
         >
@@ -477,96 +395,66 @@ export function TokensPage() {
       ),
     },
     {
-      accessorKey: "created_time",
-      header: tr("columns.created", "Created"),
+      accessorKey: 'created_time',
+      header: tr('columns.created', 'Created'),
+      cell: ({ row }) => (
+        <TimestampDisplay timestamp={row.original.created_time} className="text-sm font-mono" fallback={tr('columns.no_value', '—')} />
+      ),
+    },
+    {
+      accessorKey: 'accessed_time',
+      header: tr('columns.last_access', 'Last Access'),
       cell: ({ row }) => (
         <TimestampDisplay
-          timestamp={row.original.created_time}
+          timestamp={row.original.accessed_time > 0 ? row.original.accessed_time : null}
           className="text-sm font-mono"
-          fallback={tr("columns.no_value", "—")}
+          fallback={tr('columns.never', 'Never')}
         />
       ),
     },
     {
-      accessorKey: "accessed_time",
-      header: tr("columns.last_access", "Last Access"),
+      accessorKey: 'expired_time',
+      header: tr('columns.expires', 'Expires'),
       cell: ({ row }) => (
         <TimestampDisplay
-          timestamp={
-            row.original.accessed_time > 0 ? row.original.accessed_time : null
-          }
+          timestamp={row.original.expired_time > 0 ? row.original.expired_time : null}
           className="text-sm font-mono"
-          fallback={tr("columns.never", "Never")}
+          fallback={tr('columns.never', 'Never')}
         />
       ),
     },
     {
-      accessorKey: "expired_time",
-      header: tr("columns.expires", "Expires"),
-      cell: ({ row }) => (
-        <TimestampDisplay
-          timestamp={
-            row.original.expired_time > 0 ? row.original.expired_time : null
-          }
-          className="text-sm font-mono"
-          fallback={tr("columns.never", "Never")}
-        />
-      ),
-    },
-    {
-      header: tr("columns.actions", "Actions"),
+      header: tr('columns.actions', 'Actions'),
       cell: ({ row }) => {
         const token = row.original;
         return (
           <ResponsiveActionGroup className="mobile-table-cell" justify="start">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => navigate(`/tokens/edit/${token.id}`)}
-              className="touch-target"
-            >
-              {tr("actions.edit", "Edit")}
+            <Button variant="outline" size="sm" onClick={() => navigate(`/tokens/edit/${token.id}`)} className="touch-target">
+              {tr('actions.edit', 'Edit')}
             </Button>
             <Button
               variant="outline"
               size="sm"
-              onClick={() =>
-                manage(
-                  token.id,
-                  token.status === TOKEN_STATUS.ENABLED ? "disable" : "enable"
-                )
-              }
+              onClick={() => manage(token.id, token.status === TOKEN_STATUS.ENABLED ? 'disable' : 'enable')}
               className={cn(
-                "touch-target",
-                token.status === TOKEN_STATUS.ENABLED
-                  ? "text-orange-600 hover:text-orange-700"
-                  : "text-green-600 hover:text-green-700"
+                'touch-target',
+                token.status === TOKEN_STATUS.ENABLED ? 'text-orange-600 hover:text-orange-700' : 'text-green-600 hover:text-green-700'
               )}
             >
-              {token.status === TOKEN_STATUS.ENABLED
-                ? tr("actions.disable", "Disable")
-                : tr("actions.enable", "Enable")}
+              {token.status === TOKEN_STATUS.ENABLED ? tr('actions.disable', 'Disable') : tr('actions.enable', 'Enable')}
             </Button>
             <Button
               variant="destructive"
               size="sm"
               onClick={() => {
                 const label = formatTokenLabel(token);
-                if (
-                  confirm(
-                    tr(
-                      "confirm.delete",
-                      'Are you sure you want to delete token "{{label}}"?',
-                      { label }
-                    )
-                  )
-                ) {
-                  manage(token.id, "delete");
+                if (confirm(tr('confirm.delete', 'Are you sure you want to delete token "{{label}}"?', { label }))) {
+                  manage(token.id, 'delete');
                 }
               }}
               className="touch-target"
             >
-              {tr("actions.delete", "Delete")}
+              {tr('actions.delete', 'Delete')}
             </Button>
           </ResponsiveActionGroup>
         );
@@ -576,7 +464,7 @@ export function TokensPage() {
 
   const handlePageChange = (newPageIndex: number, newPageSize: number) => {
     setSearchParams((prev) => {
-      prev.set("p", (newPageIndex + 1).toString());
+      prev.set('p', (newPageIndex + 1).toString());
       return prev;
     });
     load(newPageIndex, newPageSize);
@@ -588,10 +476,7 @@ export function TokensPage() {
     // Don't call load here - let onPageChange handle it to avoid duplicate API calls
   };
 
-  const handleSortChange = (
-    newSortBy: string,
-    newSortOrder: "asc" | "desc"
-  ) => {
+  const handleSortChange = (newSortBy: string, newSortOrder: 'asc' | 'desc') => {
     setSortBy(newSortBy);
     setSortOrder(newSortOrder);
     // Let useEffect handle the reload to avoid double requests
@@ -608,88 +493,53 @@ export function TokensPage() {
   return (
     <TooltipProvider delayDuration={150}>
       <ResponsivePageContainer
-        title={tr("title", "Tokens")}
-        description={tr("description", "Manage your API access tokens")}
+        title={tr('title', 'Tokens')}
+        description={tr('description', 'Manage your API access tokens')}
         actions={
           <Button
-            onClick={() => navigate("/tokens/add")}
-            className={cn("gap-2", isMobile ? "w-full touch-target" : "")}
+            onClick={() => navigate('/tokens/add')}
+            className={cn('gap-2 whitespace-nowrap', isMobile ? 'w-full touch-target' : '')}
+            size={isMobile ? 'sm' : 'md'}
           >
             <Plus className="h-4 w-4" />
-            {isMobile
-              ? tr("actions.add_mobile", "Add New Token")
-              : tr("actions.add", "Add Token")}
+            {isMobile ? tr('actions.add_mobile', 'Add New Token') : tr('actions.add', 'Add Token')}
           </Button>
         }
       >
-        <Card>
-          <CardContent className={cn(isMobile ? "p-4" : "p-6")}>
+        <Card className="border-0 md:border shadow-none md:shadow-sm">
+          <CardContent className={cn(isMobile ? 'p-2' : 'p-6')}>
             <EnhancedDataTable
               columns={columns}
               data={data}
               floatingRowActions={(row) => (
                 <div className="flex items-center gap-1">
-                  <Button
-                    variant="ghost"
-                    size="icon"
+                  <ListActionButton
                     onClick={() => navigate(`/tokens/edit/${row.id}`)}
-                    title={tr("actions.edit", "Edit")}
-                  >
-                    <Settings className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={() =>
-                      manage(
-                        row.id,
-                        row.status === TOKEN_STATUS.ENABLED
-                          ? "disable"
-                          : "enable"
-                      )
-                    }
-                    title={
-                      row.status === TOKEN_STATUS.ENABLED
-                        ? tr("actions.disable", "Disable")
-                        : tr("actions.enable", "Enable")
-                    }
+                    title={tr('actions.edit', 'Edit')}
+                    icon={<Settings className="h-4 w-4" />}
+                  />
+                  <ListActionButton
+                    onClick={() => manage(row.id, row.status === TOKEN_STATUS.ENABLED ? 'disable' : 'enable')}
+                    title={row.status === TOKEN_STATUS.ENABLED ? tr('actions.disable', 'Disable') : tr('actions.enable', 'Enable')}
                     className={
-                      row.status === TOKEN_STATUS.ENABLED
-                        ? "text-orange-600 hover:text-orange-700"
-                        : "text-green-600 hover:text-green-700"
+                      row.status === TOKEN_STATUS.ENABLED ? 'text-orange-600 hover:text-orange-700' : 'text-green-600 hover:text-green-700'
                     }
-                  >
-                    {row.status === TOKEN_STATUS.ENABLED ? (
-                      <Ban className="h-4 w-4" />
-                    ) : (
-                      <CheckCircle className="h-4 w-4" />
-                    )}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
+                    icon={row.status === TOKEN_STATUS.ENABLED ? <Ban className="h-4 w-4" /> : <CheckCircle className="h-4 w-4" />}
+                  />
+                  <ListActionButton
                     onClick={() => {
                       const label =
                         row.name ||
-                        tr("table.id_placeholder", "(ID {{id}})", {
+                        tr('table.id_placeholder', '(ID {{id}})', {
                           id: row.id,
                         });
-                      if (
-                        confirm(
-                          tr(
-                            "confirm.delete",
-                            'Are you sure you want to delete token "{{label}}"?',
-                            { label }
-                          )
-                        )
-                      ) {
-                        manage(row.id, "delete");
+                      if (confirm(tr('confirm.delete', 'Are you sure you want to delete token "{{label}}"?', { label }))) {
+                        manage(row.id, 'delete');
                       }
                     }}
-                    title={tr("actions.delete", "Delete")}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
+                    title={tr('actions.delete', 'Delete')}
+                    icon={<Trash2 className="h-4 w-4" />}
+                  />
                 </div>
               )}
               pageIndex={pageIndex}
@@ -706,23 +556,13 @@ export function TokensPage() {
               onSearchChange={searchTokens}
               onSearchValueChange={setSearchKeyword}
               onSearchSubmit={performSearch}
-              searchPlaceholder={tr(
-                "search.placeholder",
-                "Search tokens by name..."
-              )}
+              searchPlaceholder={tr('search.placeholder', 'Search tokens by name...')}
               allowSearchAdditions={true}
               onRefresh={refresh}
               loading={loading}
-              emptyMessage={tr(
-                "empty",
-                "No tokens found. Create your first token to get started."
-              )}
+              emptyMessage={tr('empty', 'No tokens found. Create your first token to get started.')}
               mobileCardLayout={true}
-              hideColumnsOnMobile={[
-                "created_time",
-                "accessed_time",
-                "expired_time",
-              ]}
+              hideColumnsOnMobile={['created_time', 'accessed_time', 'expired_time']}
               compactMode={isMobile}
             />
           </CardContent>
@@ -739,24 +579,20 @@ export function TokensPage() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>
-              {tr("dialog.manual_copy_title", "Manual copy required")}
-            </DialogTitle>
+            <DialogTitle>{tr('dialog.manual_copy_title', 'Manual copy required')}</DialogTitle>
             <DialogDescription>
               {tr(
-                "dialog.manual_copy_description",
-                "Clipboard access is unavailable. Copy the API key below manually to continue using it."
+                'dialog.manual_copy_description',
+                'Clipboard access is unavailable. Copy the API key below manually to continue using it.'
               )}
             </DialogDescription>
           </DialogHeader>
           <div className="rounded-md border border-dashed bg-muted/40 p-4">
-            <span className="block font-mono text-sm break-all">
-              {manualCopyToken?.key}
-            </span>
+            <span className="block font-mono text-sm break-all">{manualCopyToken?.key}</span>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={clearManualCopyToken}>
-              {tr("dialog.close", "Close")}
+              {tr('dialog.close', 'Close')}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -16,6 +16,7 @@ import (
 )
 
 func TestCleanFunctionParameters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx // Context for future use
 
@@ -37,7 +38,7 @@ func TestCleanFunctionParameters(t *testing.T) {
 				"additionalProperties": false,
 			},
 			expected: map[string]any{
-				"type": "object",
+				"type": "OBJECT",
 				"properties": map[string]any{
 					"name": map[string]any{
 						"type": "string",
@@ -65,7 +66,7 @@ func TestCleanFunctionParameters(t *testing.T) {
 				},
 			},
 			expected: map[string]any{
-				"type": "object",
+				"type": "OBJECT",
 				"properties": map[string]any{
 					"nested": map[string]any{
 						"type":        "object",
@@ -93,7 +94,7 @@ func TestCleanFunctionParameters(t *testing.T) {
 				},
 			},
 			expected: map[string]any{
-				"type": "object",
+				"type": "OBJECT",
 				"properties": map[string]any{
 					"city": map[string]any{
 						"type": "string",
@@ -134,7 +135,7 @@ func TestCleanFunctionParameters(t *testing.T) {
 				},
 			},
 			expected: map[string]any{
-				"type": "object",
+				"type": "OBJECT",
 				"properties": map[string]any{
 					"dateRange": map[string]any{
 						"type": "object",
@@ -196,7 +197,7 @@ func TestCleanFunctionParameters(t *testing.T) {
 				"strict":               true,
 			},
 			expected: map[string]any{
-				"type": "object",
+				"type": "OBJECT",
 				"properties": map[string]any{
 					"dateRange": map[string]any{
 						"description": "Date range for events",
@@ -223,10 +224,29 @@ func TestCleanFunctionParameters(t *testing.T) {
 				// additionalProperties, description, strict removed at top level
 			},
 		},
+		{
+			name: "force object type when missing",
+			input: map[string]any{
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type": "string",
+					},
+				},
+			},
+			expected: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type": "string",
+					},
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			startTime := time.Now()
 			result := cleanFunctionParameters(tt.input)
 			elapsed := time.Since(startTime)
@@ -302,6 +322,7 @@ func TestConvertToolChoiceToConfig(t *testing.T) {
 }
 
 func TestCleanJsonSchemaForGemini(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx // Context for future use
 
@@ -405,6 +426,7 @@ func TestCleanJsonSchemaForGemini(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			startTime := time.Now()
 			result := cleanJsonSchemaForGemini(tt.input)
 			elapsed := time.Since(startTime)
@@ -424,6 +446,7 @@ func TestCleanJsonSchemaForGemini(t *testing.T) {
 }
 
 func TestConvertRequestWithToolsRegression(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx // Context for future use
 
@@ -540,7 +563,56 @@ func TestConvertRequestWithToolsRegression(t *testing.T) {
 	require.True(t, exists, "description should be preserved in nested objects")
 }
 
+func TestConvertRequest_SystemInstructionSupportedNoDummy(t *testing.T) {
+	t.Parallel()
+
+	textRequest := model.GeneralOpenAIRequest{
+		Model: "gemini-3-pro-preview",
+		Messages: []model.Message{
+			{Role: "system", Content: "Act like a friendly engineer."},
+			{Role: "user", Content: "hi"},
+		},
+	}
+
+	gReq := ConvertRequest(textRequest)
+	require.NotNil(t, gReq)
+	require.NotNil(t, gReq.SystemInstruction, "supported models should keep system_instruction field")
+	require.Len(t, gReq.Contents, 1, "only the user prompt should be forwarded to contents")
+	require.Equal(t, "user", gReq.Contents[0].Role)
+	require.Len(t, gReq.Contents[0].Parts, 1)
+	require.Equal(t, "hi", gReq.Contents[0].Parts[0].Text)
+
+	lastRole := gReq.Contents[len(gReq.Contents)-1].Role
+	require.Equal(t, "user", lastRole, "streaming requests must end with a user turn when system_instruction is supported")
+}
+
+func TestConvertRequest_SystemInstructionFallbackAddsDummy(t *testing.T) {
+	t.Parallel()
+
+	textRequest := model.GeneralOpenAIRequest{
+		Model: "gemini-1.5-flash",
+		Messages: []model.Message{
+			{Role: "system", Content: "Fallback prompt"},
+			{Role: "user", Content: "Status?"},
+		},
+	}
+
+	gReq := ConvertRequest(textRequest)
+	require.NotNil(t, gReq)
+	require.Nil(t, gReq.SystemInstruction, "models without support should not set system_instruction")
+	require.GreaterOrEqual(t, len(gReq.Contents), 3, "system prompt, dummy model reply, and user question expected")
+	require.Equal(t, "user", gReq.Contents[0].Role)
+	require.Equal(t, "model", gReq.Contents[1].Role)
+	require.NotEmpty(t, gReq.Contents[1].Parts)
+	require.Equal(t, "Okay", gReq.Contents[1].Parts[0].Text)
+	require.Equal(t, "user", gReq.Contents[2].Role)
+
+	lastRole := gReq.Contents[len(gReq.Contents)-1].Role
+	require.Equal(t, "user", lastRole, "fallback conversation must still end with a user turn")
+}
+
 func TestSupportedFormatsOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx // Context for future use
 
@@ -561,6 +633,7 @@ func TestSupportedFormatsOnly(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(fmt.Sprintf("format_%s", tc.format), func(t *testing.T) {
+			t.Parallel()
 			input := map[string]any{
 				"type":   "string",
 				"format": tc.format,
@@ -582,6 +655,7 @@ func TestSupportedFormatsOnly(t *testing.T) {
 }
 
 func TestErrorHandling(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx // Context for future use
 
@@ -600,6 +674,7 @@ func TestErrorHandling(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			// These should not panic
 			result1 := cleanFunctionParameters(tc.input)
 			result2 := cleanJsonSchemaForGemini(tc.input)
@@ -613,6 +688,7 @@ func TestErrorHandling(t *testing.T) {
 }
 
 func TestFormatConversionRegression(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx
 
@@ -662,6 +738,7 @@ func TestFormatConversionRegression(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			input := map[string]any{
 				"type":   "string",
 				"format": tt.inputFormat,
@@ -684,6 +761,7 @@ func TestFormatConversionRegression(t *testing.T) {
 }
 
 func TestOriginalErrorScenario(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx
 
@@ -788,6 +866,7 @@ func TestOriginalErrorScenario(t *testing.T) {
 }
 
 func TestCleanJsonSchemaForGeminiFormatMapping(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx
 
@@ -842,6 +921,7 @@ func TestCleanJsonSchemaForGeminiFormatMapping(t *testing.T) {
 }
 
 func TestErrorHandlingWithProperWrapping(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx
 
@@ -860,6 +940,7 @@ func TestErrorHandlingWithProperWrapping(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			// These should not panic and should handle errors gracefully
 			result1 := cleanFunctionParameters(tc.input)
 			result2 := cleanJsonSchemaForGemini(tc.input)
@@ -873,6 +954,7 @@ func TestErrorHandlingWithProperWrapping(t *testing.T) {
 }
 
 func TestPerformanceWithUTCTiming(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx
 
@@ -949,6 +1031,7 @@ func verifyNoAdditionalProperties(obj any) error {
 }
 
 func TestOriginalLogErrorFixed(t *testing.T) {
+	t.Parallel()
 	// This reproduces the exact case from the log that was failing:
 	// "Invalid JSON payload received. Unknown name \"additionalProperties\"
 	// at 'tools[0].function_declarations[0].parameters.properties[0].value': Cannot find field."
@@ -1025,6 +1108,7 @@ func TestOriginalLogErrorFixed(t *testing.T) {
 }
 
 func TestUsageMetadataPriority(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_ = ctx
 
@@ -1115,6 +1199,7 @@ func TestUsageMetadataPriority(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			// Mock the responseGeminiChat2OpenAI and CountTokenText functions by creating usage manually
 			var actualUsage model.Usage
 

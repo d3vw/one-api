@@ -2,13 +2,16 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/gin-gonic/gin"
@@ -20,6 +23,7 @@ import (
 	"github.com/songquanpeng/one-api/common/client"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/ctxkey"
+	"github.com/songquanpeng/one-api/common/graceful"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/adaptor/openai"
@@ -29,15 +33,23 @@ import (
 	relaymodel "github.com/songquanpeng/one-api/relay/model"
 )
 
+var (
+	responseFallbackDBOnce      sync.Once
+	responseFallbackMigrateOnce sync.Once
+	responseFallbackFixtureMu   sync.Mutex
+)
+
 const (
 	fallbackUserID              = 99001
 	fallbackTokenID             = 99002
 	fallbackChannelID           = 99003
 	fallbackCompatibleChannelID = 99004
 	fallbackAnthropicChannelID  = 99005
+	fallbackOpenAIChannelID     = 99006
 )
 
 func TestRenderChatResponseAsResponseAPI(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -185,7 +197,111 @@ func TestRelayResponseAPIHelper_FallbackAzure(t *testing.T) {
 	require.Equal(t, "Hello via response API", chatReq.Messages[1].StringContent(), "user message not preserved")
 }
 
+func TestRelayResponseAPIHelper_FallbackSearchPreviewModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ensureResponseFallbackFixtures(t)
+
+	prevRedis := common.IsRedisEnabled()
+	common.SetRedisEnabled(false)
+	t.Cleanup(func() { common.SetRedisEnabled(prevRedis) })
+
+	prevLogConsume := config.IsLogConsumeEnabled()
+	config.SetLogConsumeEnabled(false)
+	t.Cleanup(func() { config.SetLogConsumeEnabled(prevLogConsume) })
+
+	upstreamCalled := false
+	var upstreamPath string
+	var upstreamBody []byte
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalled = true
+		upstreamPath = r.URL.Path
+		if r.URL.RawQuery != "" {
+			upstreamPath += "?" + r.URL.RawQuery
+		}
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err, "failed to read upstream body")
+		upstreamBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+		  "id": "chatcmpl-fallback-search",
+		  "object": "chat.completion",
+		  "created": 1741036800,
+		  "model": "gpt-4o-mini-search-preview",
+		  "choices": [
+		    {
+		      "index": 0,
+		      "message": {"role": "assistant", "content": "search fallback ok"},
+		      "finish_reason": "stop"
+		    }
+		  ],
+		  "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+		}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	prevClient := client.HTTPClient
+	client.HTTPClient = upstream.Client()
+	t.Cleanup(func() { client.HTTPClient = prevClient })
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+
+	requestPayload := `{"model":"gpt-4o-mini-search-preview","stream":false,"instructions":"You are helpful.","input":[{"role":"user","content":[{"type":"input_text","text":"Hello via response API"}]}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(requestPayload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer openai-key")
+	c.Request = req
+
+	gmw.SetLogger(c, logger.Logger)
+
+	c.Set(ctxkey.Channel, channeltype.OpenAI)
+	c.Set(ctxkey.ChannelId, fallbackOpenAIChannelID)
+	c.Set(ctxkey.ChannelModel, &model.Channel{Id: fallbackOpenAIChannelID, Type: channeltype.OpenAI})
+	c.Set(ctxkey.TokenId, fallbackTokenID)
+	c.Set(ctxkey.TokenName, "fallback-token")
+	c.Set(ctxkey.Id, fallbackUserID)
+	c.Set(ctxkey.Group, "default")
+	c.Set(ctxkey.ModelMapping, map[string]string{})
+	c.Set(ctxkey.ChannelRatio, 1.0)
+	c.Set(ctxkey.RequestModel, "gpt-4o-mini-search-preview")
+	c.Set(ctxkey.BaseURL, upstream.URL)
+	c.Set(ctxkey.ContentType, "application/json")
+	c.Set(ctxkey.RequestId, "req_fallback_search_preview")
+	c.Set(ctxkey.TokenQuotaUnlimited, true)
+	c.Set(ctxkey.TokenQuota, int64(0))
+	c.Set(ctxkey.Username, "response-fallback")
+	c.Set(ctxkey.UserQuota, int64(1_000_000))
+	c.Set(ctxkey.Config, model.ChannelConfig{})
+
+	apiErr := RelayResponseAPIHelper(c)
+	require.Nil(t, apiErr, "RelayResponseAPIHelper returned error")
+
+	require.Equal(t, http.StatusOK, recorder.Code, "unexpected status code")
+	require.True(t, upstreamCalled, "expected upstream to be called")
+	require.Equal(t, "/v1/chat/completions", upstreamPath, "expected chat completions fallback for search-preview model")
+
+	var chatReq relaymodel.GeneralOpenAIRequest
+	err := json.Unmarshal(upstreamBody, &chatReq)
+	require.NoError(t, err, "failed to unmarshal upstream chat request")
+	require.Equal(t, "gpt-4o-mini-search-preview", chatReq.Model, "expected chat request model unchanged")
+	require.Len(t, chatReq.Messages, 2, "expected system+user messages")
+	require.Equal(t, "You are helpful.", chatReq.Messages[0].StringContent())
+	require.Equal(t, "Hello via response API", chatReq.Messages[1].StringContent())
+
+	var fallbackResp openai.ResponseAPIResponse
+	err = json.Unmarshal(recorder.Body.Bytes(), &fallbackResp)
+	require.NoError(t, err, "failed to unmarshal fallback response body")
+	require.Equal(t, "completed", fallbackResp.Status, "expected response status completed")
+	require.Len(t, fallbackResp.Output, 1, "expected single output item")
+	require.Equal(t, "message", fallbackResp.Output[0].Type)
+	require.Equal(t, "search fallback ok", fallbackResp.Output[0].Content[0].Text, "unexpected output content")
+	require.NotNil(t, fallbackResp.Usage)
+	require.Equal(t, 14, fallbackResp.Usage.TotalTokens, "unexpected usage total tokens")
+}
+
 func TestRelayResponseAPIHelper_FallbackBlocksDisallowedWebSearch(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	ensureResponseFallbackFixtures(t)
 
@@ -604,6 +720,7 @@ func TestRelayResponseAPIHelper_FallbackAnthropicStreamingHandled(t *testing.T) 
 }
 
 func TestNormalizeResponseAPIRawBody_RemovesUnsupportedParams(t *testing.T) {
+	t.Parallel()
 	temp := 0.7
 	topP := 0.9
 	req := &openai.ResponseAPIRequest{Model: "gpt-5-mini", Temperature: &temp, TopP: &topP}
@@ -613,10 +730,47 @@ func TestNormalizeResponseAPIRawBody_RemovesUnsupportedParams(t *testing.T) {
 	require.Nil(t, req.TopP, "expected top_p pointer to be nil after sanitization")
 
 	raw := []byte(`{"model":"gpt-5-mini","temperature":0.7,"top_p":0.9}`)
-	patched, err := normalizeResponseAPIRawBody(raw, req)
+	patched, _, _, err := normalizeResponseAPIRawBody(raw, req, channeltype.OpenAI)
 	require.NoError(t, err, "normalizeResponseAPIRawBody failed")
 	require.False(t, bytes.Contains(patched, []byte(`"temperature"`)), "temperature should have been removed: %s", patched)
 	require.False(t, bytes.Contains(patched, []byte(`"top_p"`)), "top_p should have been removed: %s", patched)
+}
+
+func TestNormalizeResponseAPIRawBody_NormalizesAssistantHistoryContentType(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{
+	  "model": "gpt-4o-mini",
+	  "input": [
+	    {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+	    {"role": "assistant", "content": [{"type": "input_text", "text": "hello"}]}
+	  ]
+	}`)
+
+	req := &openai.ResponseAPIRequest{Model: "gpt-4o-mini"}
+	err := json.Unmarshal(raw, req)
+	require.NoError(t, err, "failed to unmarshal request")
+
+	patched, stats, changed, err := normalizeResponseAPIRawBody(raw, req, channeltype.OpenAI)
+	require.NoError(t, err, "normalizeResponseAPIRawBody failed")
+	require.True(t, changed, "expected raw body to be changed")
+	require.Equal(t, 1, stats.AssistantInputTextFixed, "expected assistant input_text to be rewritten")
+
+	var out map[string]any
+	err = json.Unmarshal(patched, &out)
+	require.NoError(t, err, "failed to unmarshal patched payload")
+
+	input, ok := out["input"].([]any)
+	require.True(t, ok, "expected input to be an array")
+	require.Len(t, input, 2)
+
+	assistant, ok := input[1].(map[string]any)
+	require.True(t, ok)
+	content, ok := assistant["content"].([]any)
+	require.True(t, ok)
+	require.NotEmpty(t, content)
+	part, ok := content[0].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "output_text", part["type"], "expected assistant content type to be output_text")
 }
 
 type parsedSSE struct {
@@ -665,12 +819,32 @@ func parseSSEEvents(raw string) []parsedSSE {
 
 func ensureResponseFallbackFixtures(t *testing.T) {
 	t.Helper()
+	responseFallbackFixtureMu.Lock()
+	defer responseFallbackFixtureMu.Unlock()
+
+	// Tests in this package spawn post-response billing/logging tasks via graceful.GoCritical.
+	// Wait for them here to avoid SQLITE_BUSY errors when fixtures are reset between tests.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	require.NoError(t, graceful.Drain(ctx), "failed to drain critical tasks")
+
 	ensureResponseFallbackDB(t)
 
-	err := model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.UserRequestCost{}, &model.Log{}, &model.Trace{})
-	require.NoError(t, err, "failed to migrate tables")
+	responseFallbackMigrateOnce.Do(func() {
+		err := model.DB.AutoMigrate(
+			&model.User{},
+			&model.Token{},
+			&model.Channel{},
+			&model.UserRequestCost{},
+			&model.Log{},
+			&model.Trace{},
+			&model.MCPServer{},
+			&model.MCPTool{},
+		)
+		require.NoError(t, err, "failed to migrate tables")
+	})
 
-	err = model.DB.Where("id = ?", fallbackUserID).Delete(&model.User{}).Error
+	err := model.DB.Where("id = ?", fallbackUserID).Delete(&model.User{}).Error
 	require.NoError(t, err, "failed to clean user fixture")
 	user := &model.User{Id: fallbackUserID, Username: "response-fallback", Quota: 1_000_000, Status: model.UserStatusEnabled}
 	err = model.DB.Create(user).Error
@@ -707,18 +881,26 @@ func ensureResponseFallbackFixtures(t *testing.T) {
 	anthropicChannel := &model.Channel{Id: fallbackAnthropicChannelID, Type: channeltype.Anthropic, Name: "anthropic-fallback", Status: model.ChannelStatusEnabled}
 	err = model.DB.Create(anthropicChannel).Error
 	require.NoError(t, err, "failed to create anthropic channel fixture")
+
+	err = model.DB.Where("id = ?", fallbackOpenAIChannelID).Delete(&model.Channel{}).Error
+	require.NoError(t, err, "failed to clean openai channel fixture")
+	openaiChannel := &model.Channel{Id: fallbackOpenAIChannelID, Type: channeltype.OpenAI, Name: "openai-fallback", Status: model.ChannelStatusEnabled}
+	err = model.DB.Create(openaiChannel).Error
+	require.NoError(t, err, "failed to create openai channel fixture")
 }
 
 func ensureResponseFallbackDB(t *testing.T) {
 	t.Helper()
-	if model.DB != nil {
-		if model.LOG_DB == nil {
-			model.LOG_DB = model.DB
+	responseFallbackDBOnce.Do(func() {
+		if model.DB != nil {
+			if model.LOG_DB == nil {
+				model.LOG_DB = model.DB
+			}
+			return
 		}
-		return
-	}
-	db, err := gorm.Open(sqlite.Open("file:response_fallback_tests?mode=memory&cache=shared"), &gorm.Config{})
-	require.NoError(t, err, "failed to open sqlite database")
-	model.DB = db
-	model.LOG_DB = db
+		db, err := gorm.Open(sqlite.Open("file:response_fallback_tests?mode=memory&cache=shared"), &gorm.Config{})
+		require.NoError(t, err, "failed to open sqlite database")
+		model.DB = db
+		model.LOG_DB = db
+	})
 }

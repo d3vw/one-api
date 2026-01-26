@@ -53,6 +53,7 @@ func (s *adaptorStub) GetCompletionRatio(string) float64                      { 
 func (s *adaptorStub) DefaultToolingConfig() adaptor.ChannelToolConfig        { return s.tooling }
 
 func TestApplyBuiltinToolCharges_ProviderPricing(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -88,6 +89,7 @@ func TestApplyBuiltinToolCharges_ProviderPricing(t *testing.T) {
 }
 
 func TestApplyBuiltinToolCharges_ChannelOverrides(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -126,7 +128,68 @@ func TestApplyBuiltinToolCharges_ChannelOverrides(t *testing.T) {
 	require.Equal(t, int64(84), summary.CostByTool["web_search"])
 }
 
+func TestApplyBuiltinToolCharges_WebSearchPreviewPricing(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name        string
+		counts      map[string]int
+		expectedUSD float64
+	}{
+		{
+			name:        "non reasoning preview",
+			counts:      map[string]int{"web_search_preview_non_reasoning": 1},
+			expectedUSD: 0.025,
+		},
+		{
+			name:        "reasoning preview",
+			counts:      map[string]int{"web_search_preview_reasoning": 2},
+			expectedUSD: 0.01 * 2,
+		},
+	}
+
+	provider := &adaptorStub{
+		pricing: map[string]adaptor.ModelConfig{
+			"gpt-4o-mini-search-preview": {},
+		},
+		tooling: adaptor.ChannelToolConfig{
+			Pricing: map[string]adaptor.ToolPricingConfig{
+				"web_search_preview_non_reasoning": {UsdPerCall: 0.025},
+				"web_search_preview_reasoning":     {UsdPerCall: 0.01},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Set(ctxkey.ToolInvocationCounts, tt.counts)
+
+			meta := &metalib.Meta{ActualModelName: "gpt-4o-mini-search-preview"}
+			usage := &relaymodel.Usage{PromptTokens: 5, CompletionTokens: 5}
+
+			ApplyBuiltinToolCharges(c, &usage, meta, nil, provider)
+
+			expectedQuota := int64(math.Ceil(tt.expectedUSD * float64(ratio.QuotaPerUsd)))
+			require.Equal(t, expectedQuota, usage.ToolsCost)
+
+			summaryAny, exists := c.Get(ctxkey.ToolInvocationSummary)
+			require.True(t, exists)
+			summary := summaryAny.(*model.ToolUsageSummary)
+			var toolName string
+			for name := range tt.counts {
+				toolName = name
+			}
+			require.Equal(t, expectedQuota, summary.CostByTool[toolName])
+		})
+	}
+}
+
 func TestValidateChatBuiltinTools_Disallowed(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -151,6 +214,7 @@ func TestValidateChatBuiltinTools_Disallowed(t *testing.T) {
 }
 
 func TestValidateChatBuiltinTools_AllowsPricedToolWithoutWhitelist(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -175,6 +239,7 @@ func TestValidateChatBuiltinTools_AllowsPricedToolWithoutWhitelist(t *testing.T)
 }
 
 func TestValidateChatBuiltinTools_PricingFallback(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -200,6 +265,7 @@ func TestValidateChatBuiltinTools_PricingFallback(t *testing.T) {
 }
 
 func TestValidateChatBuiltinTools_RejectsWhenNeitherWhitelistedNorPriced(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -224,6 +290,7 @@ func TestValidateChatBuiltinTools_RejectsWhenNeitherWhitelistedNorPriced(t *test
 }
 
 func TestValidateChatBuiltinTools_WhitelistOverridesProviderPricing(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -256,6 +323,7 @@ func TestValidateChatBuiltinTools_WhitelistOverridesProviderPricing(t *testing.T
 }
 
 func TestValidateChatBuiltinTools_MissingPricingBlocks(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -277,6 +345,7 @@ func TestValidateChatBuiltinTools_MissingPricingBlocks(t *testing.T) {
 }
 
 func TestValidateChatBuiltinTools_WhitelistRequiresPricing(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -301,6 +370,7 @@ func TestValidateChatBuiltinTools_WhitelistRequiresPricing(t *testing.T) {
 }
 
 func TestValidateChatBuiltinTools_WhitelistAllowsWithProviderPricing(t *testing.T) {
+	t.Parallel()
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -331,6 +401,7 @@ func TestValidateChatBuiltinTools_WhitelistAllowsWithProviderPricing(t *testing.
 }
 
 func TestCollectResponseBuiltins(t *testing.T) {
+	t.Parallel()
 	req := &openai.ResponseAPIRequest{
 		Tools: []openai.ResponseAPITool{
 			{Type: "web_search"},
@@ -342,6 +413,7 @@ func TestCollectResponseBuiltins(t *testing.T) {
 }
 
 func TestValidateResponseBuiltinTools_Disallowed(t *testing.T) {
+	t.Parallel()
 	req := &openai.ResponseAPIRequest{
 		Model: "gpt-4o",
 		Tools: []openai.ResponseAPITool{{Type: "web_search"}},
@@ -364,6 +436,7 @@ func TestValidateResponseBuiltinTools_Disallowed(t *testing.T) {
 }
 
 func TestValidateResponseBuiltinTools_Allowed(t *testing.T) {
+	t.Parallel()
 	req := &openai.ResponseAPIRequest{
 		Model: "gpt-4o",
 		Tools: []openai.ResponseAPITool{{Type: "web_search"}},
@@ -383,7 +456,30 @@ func TestValidateResponseBuiltinTools_Allowed(t *testing.T) {
 	require.NoError(t, ValidateResponseBuiltinTools(req, meta, channel, nil))
 }
 
+func TestValidateResponseBuiltinTools_Excluded(t *testing.T) {
+	t.Parallel()
+	req := &openai.ResponseAPIRequest{
+		Model: "gpt-4o",
+		Tools: []openai.ResponseAPITool{{Type: "web_search"}},
+	}
+	meta := &metalib.Meta{ActualModelName: "gpt-4o"}
+	channel := &model.Channel{}
+	require.NoError(t, channel.SetModelPriceConfigs(map[string]model.ModelConfigLocal{
+		"gpt-4o": {Ratio: 1},
+	}))
+	require.NoError(t, channel.SetToolingConfig(&model.ChannelToolingConfig{
+		Whitelist: []string{"code_interpreter"},
+		Pricing: map[string]model.ToolPricingLocal{
+			"code_interpreter": {UsdPerCall: 0.03},
+		},
+	}))
+
+	excluded := map[string]struct{}{"web_search": {}}
+	require.NoError(t, ValidateResponseBuiltinToolsWithExclusions(req, meta, channel, nil, excluded))
+}
+
 func TestValidateRequestedBuiltins_DefaultsRespectAzure(t *testing.T) {
+	t.Parallel()
 	meta := &metalib.Meta{ChannelType: channeltype.Azure, ActualModelName: "azure-gpt-5-nano"}
 	channel := &model.Channel{Type: channeltype.Azure}
 	err := ValidateRequestedBuiltins("azure-gpt-5-nano", meta, channel, &openai.Adaptor{}, map[string]struct{}{"web_search": {}})
@@ -391,6 +487,7 @@ func TestValidateRequestedBuiltins_DefaultsRespectAzure(t *testing.T) {
 }
 
 func TestValidateRequestedBuiltins_OpenAIUsesProviderDefaults(t *testing.T) {
+	t.Parallel()
 	meta := &metalib.Meta{ChannelType: channeltype.OpenAI, ActualModelName: "gpt-4o"}
 	channel := &model.Channel{Type: channeltype.OpenAI}
 	require.NoError(t, ValidateRequestedBuiltins("gpt-4o", meta, channel, &openai.Adaptor{}, map[string]struct{}{"web_search": {}}))

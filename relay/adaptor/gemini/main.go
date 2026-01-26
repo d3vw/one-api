@@ -133,7 +133,16 @@ func cleanJsonSchemaForGemini(schema any) any {
 
 // cleanFunctionParameters recursively removes additionalProperties and other unsupported fields from function parameters
 func cleanFunctionParameters(params any) any {
-	return cleanFunctionParametersInternal(params, true)
+	cleaned := cleanFunctionParametersInternal(params, true)
+
+	// Gemini function declarations require parameters.type to be OBJECT (uppercase).
+	// Force the top-level schema type to OBJECT to avoid Vertex 400 errors.
+	if cleanedMap, ok := cleaned.(map[string]any); ok {
+		cleanedMap["type"] = "OBJECT"
+		return cleanedMap
+	}
+
+	return cleaned
 }
 
 // cleanFunctionParametersInternal recursively removes additionalProperties and other unsupported fields from function parameters
@@ -406,14 +415,16 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
 		}
 		// Converting system prompt to prompt from user for the same reason
 		if content.Role == "system" {
-			shouldAddDummyModelMessage = true
 			if IsModelSupportSystemInstruction(textRequest.Model) {
 				geminiRequest.SystemInstruction = &content
 				geminiRequest.SystemInstruction.Role = ""
 				continue
-			} else {
-				content.Role = "user"
 			}
+			// Models without native system instruction support require an initial
+			// assistant turn between two user prompts to keep Gemini's turn
+			// alternation happy.
+			shouldAddDummyModelMessage = true
+			content.Role = "user"
 		}
 		// Handle tool responses - convert to user role with function response format
 		if content.Role == "tool" {
