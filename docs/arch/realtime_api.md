@@ -35,18 +35,53 @@ Key principles:
 ## Interfaces and Endpoints
 
 - Public relay entry: `GET /v1/realtime` (WebSocket upgrade)
-
   - Query: `model` (required). Example: `gpt-4o-realtime-preview-2025-06-03`, `gpt-4o-mini-realtime-preview-2024-12-17`.
   - Headers from client:
     - `Authorization: Bearer <one-api-token>` (required; one-api TokenAuth)
     - `Sec-WebSocket-Protocol: openai-realtime-v1` (recommended; forwarded to upstream if present)
+    - Browsers cannot set headers on a WebSocket, so they authenticate instead with
+      `Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.<one-api-token>`.
+      `extractRawCredential` accepts that subprotocol as an auth source.
   - one-api applies: CORS, rate limits (global + channel), distribution, channel auth.
 
 - Upstream target: `wss://api.openai.com/v1/realtime?model=<model>`
   - Headers set by one-api:
     - `Authorization: Bearer <upstream-channel-key>`
-    - `Sec-WebSocket-Protocol: openai-realtime-v1` (if client requested, mirror/forward)
-    - Any additional OpenAI-required headers for Realtime beta (transparent forward if needed)
+    - `Sec-WebSocket-Protocol`: only the non-auth subprotocols the client offered,
+      via `NegotiateRealtimeSubprotocols`. The client's
+      `openai-insecure-api-key.*` entry must never be forwarded: OpenAI rejects a
+      handshake carrying both a protocol api key and an Authorization header with
+      "You must only send one of protocol api key and Authorization header", which
+      breaks every browser call. The same rule applies to the Responses WebSocket proxy.
+    - `OpenAI-Beta`: forwarded only when the client explicitly sent it. The relay must
+      not default `realtime=v1`. OpenAI removed the Realtime beta interface on
+      2026-05-12 and its GA migration guide says to drop the header; sending it
+      selects the retired beta schema, which rejects GA session fields such as
+      `session.type` with "Unknown parameter: 'session.type'". The same applies to the
+      `/v1/realtime/sessions` surface and to the legacy `openai-beta.realtime-v1`
+      subprotocol, which GA clients no longer send.
+
+- `session.update` frames are held to the model bound at connect time by the `model`
+  query parameter, which the relay rewrites to the channel's actual model name. The
+  bound model itself is allowed: the server's own `session.created` payload carries
+  `model`, and clients legitimately echo that object back. The channel's user-facing
+  alias is rewritten to the mapped upstream name. Only a *different* model is rejected,
+  with `ws_model_switch_denied` and a 1008 close. Verified upstream on 2026-09-18:
+  OpenAI accepts an unchanged model and silently ignores a changed one, so denying every
+  frame that merely mentions a model only broke conformant clients.
+
+- Transcription sessions (`?intent=transcription`) are forwarded **without** a `model`
+  query parameter. The caller still names a model for routing and billing, but the
+  upstream rejects the handshake with `invalid_model` ("You must not provide a model
+  parameter for transcription sessions"); the transcription model is chosen inside
+  `session.audio.input.transcription` and is what the receipt is billed under.
+
+- End-to-end probe: `API_BASE=... API_TOKEN=... go run ./cmd/test realtime` drives a
+  running server and a real OpenAI channel. Scenarios: `conversation` (session.update
+  echoing the bound model, two text turns, then a match of the persisted consume log
+  against the provider receipts), `audio` (PCM input with transcription enabled, which
+  must settle a second, transcription-model receipt), `model-guard` (a real switch is
+  denied) and `idle` (a connected but unused session is free). It spends real quota.
 
 Note: The OpenAI Realtime API also supports WebRTC and ephemeral tokens. For Phase 1 we only support the WebSocket path and do not issue OpenAI ephemeral tokens from one-api (that would bypass one-api’s logging/billing).
 
@@ -64,7 +99,6 @@ This section maps required changes into this repository’s existing patterns to
 ### 2) Router and controller
 
 - Router: extend `router/relay.go`
-
   - In the `/v1` group (protected by TokenAuth + Distribute + rate limits), add a WebSocket endpoint:
     - `relayV1Router.GET("/realtime", controller.RelayRealtime)`
   - Keep consistent middlewares: `RelayPanicRecover`, `TokenAuth`, `Distribute`, `GlobalRelayRateLimit`, `ChannelRateLimit`.
@@ -79,7 +113,6 @@ This section maps required changes into this repository’s existing patterns to
 ### 3) OpenAI adaptor (upstream pass-through)
 
 - New handler in `relay/adaptor/openai` (e.g., `realtime.go`) with two main functions:
-
   - `RealtimeHandler(c *gin.Context, meta *meta.Meta) (*model.ErrorWithStatusCode, *model.Usage)`
     - Upgrade the client connection to a WebSocket (via `gorilla/websocket`).
     - Create an upstream WebSocket client to OpenAI Realtime endpoint with the selected channel’s base URL and API key.
@@ -99,13 +132,11 @@ This section maps required changes into this repository’s existing patterns to
 ### 4) Billing and pricing
 
 - Pricing source: `relay/adaptor/openai/constants.go` already includes realtime models, for example:
-
   - `gpt-4o-realtime-preview[-2025-06-03]`
   - `gpt-4o-mini-realtime-preview[-2024-12-17]`
     These use the standardized “per 1M tokens” ratios and integrate with the global pricing map.
 
 - Usage accumulation:
-
   - Prefer upstream-provided usage fields from Realtime events (e.g., final response completed/summary). If present, map to `Usage.PromptTokens` and `Usage.CompletionTokens`; compute `TotalTokens` accordingly.
   - If upstream usage isn’t delivered in the session, bill 0 for Phase 1 (explicit design trade-off to avoid guessing). This is consistent with the philosophy of not over-billing. Operators may configure a minimum charge via channel overrides if desired.
   - Prompt caching (Claude-specific) does not apply to OpenAI Realtime; treat cached fields as zero.
@@ -128,7 +159,6 @@ This section maps required changes into this repository’s existing patterns to
 ### 7) Testing strategy
 
 - Unit tests:
-
   - Mode mapping: `/v1/realtime` → `relaymode.Realtime`.
   - Router integration: ensures the handler is registered and protected by TokenAuth and rate limits.
   - Usage parsing: synthetic upstream events with usage fields map into `model.Usage` correctly.
@@ -155,9 +185,8 @@ This section maps required changes into this repository’s existing patterns to
 Pseudo-code (client connects to one-api, not OpenAI directly):
 
 ```javascript
-const url =
-  "wss://<your-one-api-host>/v1/realtime?model=gpt-4o-realtime-preview-2025-06-03";
-const ws = new WebSocket(url, ["openai-realtime-v1"], {
+const url = 'wss://<your-one-api-host>/v1/realtime?model=gpt-4o-realtime-preview-2025-06-03';
+const ws = new WebSocket(url, ['openai-realtime-v1'], {
   headers: { Authorization: `Bearer ${ONE_API_TOKEN}` },
 });
 

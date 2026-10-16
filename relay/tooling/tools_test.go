@@ -10,14 +10,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing/ratio"
-	"github.com/songquanpeng/one-api/relay/channeltype"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay/adaptor"
+	deepseekadaptor "github.com/Laisky/one-api/relay/adaptor/deepseek"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/billing/ratio"
+	"github.com/Laisky/one-api/relay/channeltype"
+	metalib "github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
 )
 
 type adaptorStub struct {
@@ -186,6 +187,30 @@ func TestApplyBuiltinToolCharges_WebSearchPreviewPricing(t *testing.T) {
 			require.Equal(t, expectedQuota, summary.CostByTool[toolName])
 		})
 	}
+}
+
+// TestApplyBuiltinToolCharges_GPT56WebSearch verifies GPT-5.6 Responses web
+// search calls use the current OpenAI built-in tool pricing.
+func TestApplyBuiltinToolCharges_GPT56WebSearch(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set(ctxkey.WebSearchCallCount, 2)
+
+	meta := &metalib.Meta{ActualModelName: "gpt-5.6"}
+	usage := &relaymodel.Usage{PromptTokens: 100, CompletionTokens: 10}
+
+	ApplyBuiltinToolCharges(c, &usage, meta, nil, &openai.Adaptor{})
+
+	expectedPerCall := int64(math.Ceil(0.01 * float64(ratio.QuotaPerUsd)))
+	require.Equal(t, expectedPerCall*2, usage.ToolsCost)
+
+	summaryAny, exists := c.Get(ctxkey.ToolInvocationSummary)
+	require.True(t, exists)
+	summary := summaryAny.(*model.ToolUsageSummary)
+	require.Equal(t, 2, summary.Counts["web_search"])
+	require.Equal(t, expectedPerCall*2, summary.CostByTool["web_search"])
 }
 
 func TestValidateChatBuiltinTools_Disallowed(t *testing.T) {
@@ -491,4 +516,112 @@ func TestValidateRequestedBuiltins_OpenAIUsesProviderDefaults(t *testing.T) {
 	meta := &metalib.Meta{ChannelType: channeltype.OpenAI, ActualModelName: "gpt-4o"}
 	channel := &model.Channel{Type: channeltype.OpenAI}
 	require.NoError(t, ValidateRequestedBuiltins("gpt-4o", meta, channel, &openai.Adaptor{}, map[string]struct{}{"web_search": {}}))
+}
+
+// TestDeepSeekReviewBuiltinPolicy verifies current DeepSeek defaults reject
+// unsupported native search, prune optional built-ins, and preserve a user's
+// function tool even when that function happens to be named web_search.
+func TestDeepSeekReviewBuiltinPolicy(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4-pro"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			metadata := &metalib.Meta{ChannelType: channeltype.DeepSeek, ActualModelName: name}
+			channel := &model.Channel{Type: channeltype.DeepSeek}
+			provider := &deepseekadaptor.Adaptor{}
+			require.NotContains(t, provider.DefaultToolingConfig().Pricing, "web_search")
+			require.ErrorContains(t, ValidateRequestedBuiltins(name, metadata, channel, provider,
+				map[string]struct{}{"web_search": {}}), "not allowed")
+
+			request := &openai.ResponseAPIRequest{
+				Model: name,
+				Tools: []openai.ResponseAPITool{
+					{Type: "web_search"},
+					{Type: "function", Name: "web_search", Parameters: map[string]any{"type": "object"}},
+				},
+			}
+			removed := PruneDisallowedResponseBuiltins(request, metadata, channel, provider)
+			require.Equal(t, []string{"web_search"}, removed)
+			require.Len(t, request.Tools, 1)
+			require.Equal(t, "function", request.Tools[0].Type)
+			require.Equal(t, "web_search", request.Tools[0].Name)
+			require.NoError(t, ValidateResponseBuiltinTools(request, metadata, channel, provider))
+
+			// A forced unsupported tool must fail validation rather than silently
+			// disappearing and changing the caller's requested behavior.
+			request.Tools = []openai.ResponseAPITool{{Type: "web_search"}}
+			request.ToolChoice = map[string]any{"type": "web_search"}
+			require.Empty(t, PruneDisallowedResponseBuiltins(request, metadata, channel, provider))
+			require.ErrorContains(t, ValidateResponseBuiltinTools(request, metadata, channel, provider), "not allowed")
+		})
+	}
+}
+
+func TestNormalizeBuiltinType_ToolSearchAliases(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		input  string
+		expect string
+	}{
+		{name: "canonical web search", input: "web_search", expect: "web_search"},
+		{name: "preview alias", input: "web_search_preview", expect: "web_search"},
+		{name: "dash alias", input: "web-search", expect: "web_search"},
+		{name: "regex tool search is not web search", input: "tool_search_tool_regex_20251119", expect: "tool_search"},
+		{name: "bm25 tool search is not web search", input: "tool_search_tool_bm25_20251119", expect: "tool_search"},
+		{name: "undated tool search alias", input: "tool_search_tool_regex", expect: "tool_search"},
+		{name: "anthropic dated web search", input: "web_search_20250305", expect: "web_search"},
+		{name: "anthropic dated web fetch", input: "web_fetch_20250910", expect: "web_fetch"},
+		{name: "anthropic dated code execution", input: "code_execution_20250825", expect: "code_execution"},
+		{name: "openai preview tier keeps own key", input: "web_search_preview_reasoning", expect: ""},
+		{name: "undated provider code execution untouched", input: "code_execution", expect: ""},
+		{name: "unknown stays empty", input: "tool_search_custom", expect: ""},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.expect, NormalizeBuiltinType(tt.input))
+		})
+	}
+}
+
+// TestApplyBuiltinToolCharges_ToolSearchCountsCanonicalized verifies Tool Search
+// counters canonicalize to the free tool_search capability and never pick up the
+// web search tariff, while real web search counters keep their price.
+func TestApplyBuiltinToolCharges_ToolSearchCountsCanonicalized(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set(ctxkey.ToolInvocationCounts, map[string]int{"tool_search_tool_regex_20251119": 2, "web_search_20250305": 1})
+
+	meta := &metalib.Meta{ActualModelName: "claude-sonnet-4-5"}
+	usage := &relaymodel.Usage{PromptTokens: 10, CompletionTokens: 5}
+
+	provider := &adaptorStub{
+		pricing: map[string]adaptor.ModelConfig{
+			"claude-sonnet-4-5": {},
+		},
+		tooling: adaptor.ChannelToolConfig{
+			Pricing: map[string]adaptor.ToolPricingConfig{
+				"web_search": {UsdPerCall: 0.01},
+			},
+		},
+	}
+
+	ApplyBuiltinToolCharges(c, &usage, meta, nil, provider)
+
+	expectedPerCall := int64(math.Ceil(0.01 * float64(ratio.QuotaPerUsd)))
+	require.Equal(t, expectedPerCall, usage.ToolsCost, "only the real web search is billed")
+
+	summaryAny, exists := c.Get(ctxkey.ToolInvocationSummary)
+	require.True(t, exists)
+	summary := summaryAny.(*model.ToolUsageSummary)
+	require.Equal(t, 2, summary.Counts["tool_search"])
+	require.Equal(t, 1, summary.Counts["web_search"])
+	require.Zero(t, summary.CostByTool["tool_search"])
+	require.Equal(t, expectedPerCall, summary.CostByTool["web_search"])
 }

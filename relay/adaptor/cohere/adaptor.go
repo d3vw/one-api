@@ -10,11 +10,12 @@ import (
 	"github.com/Laisky/errors/v2"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/meta"
-	"github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/relay/adaptor"
+	billingratio "github.com/Laisky/one-api/relay/billing/ratio"
+	"github.com/Laisky/one-api/relay/meta"
+	"github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/relaymode"
 )
 
 type Adaptor struct {
@@ -33,6 +34,8 @@ func (a *Adaptor) Init(meta *meta.Meta) {
 
 func (a *Adaptor) GetRequestURL(meta *meta.Meta) (string, error) {
 	switch meta.Mode {
+	case relaymode.Embeddings:
+		return strings.TrimSuffix(strings.TrimSuffix(strings.TrimRight(meta.BaseURL, "/"), "/v2"), "/v1") + "/v2/embed", nil
 	case relaymode.Rerank:
 		return fmt.Sprintf("%s/v2/rerank", meta.BaseURL), nil
 	default:
@@ -49,6 +52,9 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Request, meta *me
 func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.GeneralOpenAIRequest) (any, error) {
 	if request == nil {
 		return nil, errors.New("request is nil")
+	}
+	if relayMode == relaymode.Embeddings {
+		return convertEmbedRequest(c, request)
 	}
 	return ConvertRequest(*request), nil
 }
@@ -203,10 +209,18 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, meta *meta.Meta, requestBody io.Reader) (*http.Response, error) {
-	return adaptor.DoRequestHelper(a, c, meta, requestBody)
+	ClearRejection(c)
+	response, err := adaptor.DoRequestHelper(a, c, meta, requestBody)
+	if err == nil {
+		recordAdmissionRejection(c, response)
+	}
+	return response, err
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Meta) (usage *model.Usage, err *model.ErrorWithStatusCode) {
+	if meta.Mode == relaymode.Embeddings {
+		return embedResponse(c, resp, meta)
+	}
 	if meta.IsStream {
 		err, usage = StreamHandler(c, resp)
 	} else {
@@ -239,7 +253,7 @@ func (a *Adaptor) GetModelRatio(modelName string) float64 {
 		return price.Ratio
 	}
 	// Default Cohere pricing
-	return 0.5 * 0.000001 // Default USD pricing
+	return 0.5 * billingratio.MilliTokensUsd // Default USD pricing in internal quota units
 }
 
 func (a *Adaptor) GetCompletionRatio(modelName string) float64 {

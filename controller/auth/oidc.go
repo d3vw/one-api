@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -14,9 +13,10 @@ import (
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/controller"
-	"github.com/songquanpeng/one-api/model"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/controller"
+	"github.com/Laisky/one-api/model"
 )
 
 type OidcResponse struct {
@@ -81,15 +81,14 @@ func getOidcUserInfoByCode(code string) (*OidcUser, error) {
 	return &oidcUser, nil
 }
 
+// OidcAuth handles the OIDC callback. After the session state check it binds
+// the OIDC subject to the signed-in account, or signs in (provisioning when
+// registration is open) the linked account, requiring its TOTP code through
+// controller.CompleteOAuthLogin when 2FA is enabled.
 func OidcAuth(c *gin.Context) {
 	ctx := gmw.Ctx(c)
 	session := sessions.Default(c)
-	state := c.Query("state")
-	if state == "" || session.Get("oauth_state") == nil || state != session.Get("oauth_state").(string) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"success": false,
-			"message": "state is empty or not same",
-		})
+	if !validateOAuthState(c, "oidc") {
 		return
 	}
 	username := session.Get("username")
@@ -98,19 +97,13 @@ func OidcAuth(c *gin.Context) {
 		return
 	}
 	if !config.OidcEnabled {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "Administrator has not enabled OIDC Log in and Sign up",
-		})
+		helper.RespondError(c, errors.New("Administrator has not enabled OIDC Log in and Sign up"))
 		return
 	}
 	code := c.Query("code")
 	oidcUser, err := getOidcUserInfoByCode(code)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		helper.RespondError(c, err)
 		return
 	}
 	user := model.User{
@@ -119,10 +112,7 @@ func OidcAuth(c *gin.Context) {
 	if model.IsOidcIdAlreadyTaken(user.OidcId) {
 		err := user.FillUserByOidcId()
 		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": err.Error(),
-			})
+			helper.RespondError(c, err)
 			return
 		}
 	} else {
@@ -131,7 +121,7 @@ func OidcAuth(c *gin.Context) {
 			if oidcUser.PreferredUsername != "" {
 				user.Username = oidcUser.PreferredUsername
 			} else {
-				user.Username = "oidc_" + strconv.Itoa(model.GetMaxUserId()+1)
+				user.Username = defaultOAuthUsername("oidc")
 			}
 			if oidcUser.Name != "" {
 				user.DisplayName = oidcUser.Name
@@ -140,82 +130,47 @@ func OidcAuth(c *gin.Context) {
 			}
 			err := user.Insert(ctx, 0)
 			if err != nil {
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
+				if controller.IsUsernameAlreadyTakenError(err) {
+					controller.RespondUsernameAlreadyExists(c)
+					return
+				}
+				helper.RespondError(c, err)
 				return
 			}
 		} else {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": "The administrator has turned off new user registration",
-			})
+			helper.RespondError(c, errors.New("The administrator has turned off new user registration"))
 			return
 		}
 	}
 
 	if user.Status != model.UserStatusEnabled {
-		c.JSON(http.StatusOK, gin.H{
-			"message": "User has been banned",
-			"success": false,
-		})
+		helper.RespondError(c, errors.New("User has been banned"))
 		return
 	}
-	controller.SetupLogin(&user, c)
+	controller.CompleteOAuthLogin(&user, c)
 }
 
+// OidcBind attaches the OIDC subject resolved from the callback code to the
+// account of the current dashboard session. The account must pass the
+// dashboard checks before the provider is contacted, and only the oidc_id
+// column is written. It returns no value and always writes a response.
 func OidcBind(c *gin.Context) {
 	if !config.OidcEnabled {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "The administrator has turned off new user registration",
-		})
+		helper.RespondError(c, errors.New("The administrator has turned off new user registration"))
 		return
 	}
-	code := c.Query("code")
-	oidcUser, err := getOidcUserInfoByCode(code)
+	userID, ok := resolveBindingUserID(c)
+	if !ok {
+		return
+	}
+	oidcUser, err := getOidcUserInfoByCode(c.Query("code"))
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		helper.RespondError(c, err)
 		return
 	}
-	user := model.User{
-		OidcId: oidcUser.OpenID,
-	}
-	if model.IsOidcIdAlreadyTaken(user.OidcId) {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "This OIDC account has already been bound",
-		})
+	if model.IsOidcIdAlreadyTaken(oidcUser.OpenID) {
+		helper.RespondError(c, errors.New("This OIDC account has already been bound"))
 		return
 	}
-	session := sessions.Default(c)
-	id := session.Get("id")
-	// id := c.GetInt("id")  // critical bug!
-	user.Id = id.(int)
-	err = user.FillUserById()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	user.OidcId = oidcUser.OpenID
-	err = user.Update(false)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "bind",
-	})
-	return
+	bindOAuthIdentity(c, userID, model.OAuthIdentityOidc, oidcUser.OpenID, "bind")
 }

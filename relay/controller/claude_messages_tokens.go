@@ -4,53 +4,168 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
+	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/adaptor/common/claudevision"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	relaymodel "github.com/Laisky/one-api/relay/model"
 )
 
-// getClaudeMessagesPromptTokens estimates the number of prompt tokens for Claude Messages API.
-func getClaudeMessagesPromptTokens(ctx context.Context, request *ClaudeMessagesRequest) int {
+const claudeFileImageFallbackTokens = 853
+
+// fastTokenEstimateThreshold names the former shortcut boundary for compatibility regressions.
+const fastTokenEstimateThreshold = 1 * 1024 * 1024
+
+// estimateClaudeMessagesPromptTokens counts the same semantic content for every serialized body size.
+// The body size does not justify a lower quote; transport limits bound accepted input separately.
+func estimateClaudeMessagesPromptTokens(ctx context.Context, request *ClaudeMessagesRequest, _ int) (int, error) {
+	return getClaudeMessagesPromptTokens(ctx, request)
+}
+
+// getClaudeMessagesPromptTokens returns a native prompt estimate or an error
+// for malformed PDF sources or unrepresentable document and prompt token sums.
+func getClaudeMessagesPromptTokens(ctx context.Context, request *ClaudeMessagesRequest) (int, error) {
+	if request == nil {
+		return 0, errors.New("nil native Claude prompt quote")
+	}
 	logger := gmw.GetLogger(ctx)
 
 	// Convert Claude Messages to OpenAI format for accurate token counting
 	openaiRequest := convertClaudeToOpenAIForTokenCounting(request)
 
-	// Use simple character-based estimation for now to avoid tiktoken issues
-	// This can be improved later with proper tokenization
-	promptTokens := estimateTokensFromMessages(openaiRequest.Messages)
+	// Use OpenAI token counter for accurate tokenization
+	modelName := claudeReservationModel(request)
+	promptTokens := openai.CountTokenMessages(ctx, openaiRequest.Messages, modelName)
 
 	// Add tokens for tools if present
-	toolsTokens := 0
 	if len(request.Tools) > 0 {
-		toolsTokens = countClaudeToolsTokens(ctx, request.Tools, "gpt-3.5-turbo")
-		promptTokens += toolsTokens
+		promptTokens += countClaudeToolsTokens(ctx, request.Tools, request.Model)
 	}
 
-	// Add tokens for images using Claude-specific calculation
-	imageTokens := calculateClaudeImageTokens(ctx, request)
-	promptTokens += imageTokens
+	fileImageTokens := countClaudeFileImageTokens(request)
+	if claudevision.IsSonnet55(modelName) {
+		// Converted URL images were already counted above; add only missing native blocks.
+		convertedImages := 0
+		for _, message := range openaiRequest.Messages {
+			for _, part := range message.ParseContent() {
+				if part.Type == relaymodel.ContentTypeImageURL {
+					convertedImages++
+				}
+			}
+		}
+		fileImageTokens = max(0, countClaudeNativeImageAllowance(request)-convertedImages*claudevision.Sonnet55MaxImageTokens)
+	}
+	if fileImageTokens > 0 {
+		promptTokens += fileImageTokens
+	}
 
-	textTokens := promptTokens - imageTokens - toolsTokens
+	documentTokens, err := countClaudeNativeDocumentAllowance(ctx, request)
+	if err != nil {
+		return 0, err
+	}
+	if promptTokens < 0 || documentTokens > math.MaxInt-promptTokens {
+		return 0, errors.New("native Claude prompt token sum exceeds integer range")
+	}
+	promptTokens += documentTokens
 
 	logger.Debug("estimated prompt tokens for Claude Messages",
 		zap.Int("total", promptTokens),
-		zap.Int("text", textTokens),
-		zap.Int("tools", toolsTokens),
-		zap.Int("images", imageTokens),
+		zap.String("model", request.Model),
+		zap.Int("image_fallback", fileImageTokens),
+		zap.Int("document_allowance", documentTokens),
 	)
-	return promptTokens
+	return promptTokens, nil
+}
+
+// countClaudeFileImageTokens estimates tokens for image blocks that reference file-based sources.
+// Parameters: request is the Claude Messages API request.
+// Returns: the estimated token count for file-based images.
+func countClaudeFileImageTokens(request *ClaudeMessagesRequest) int {
+	if request == nil {
+		return 0
+	}
+
+	total := 0
+	for _, message := range request.Messages {
+		total += countClaudeFileImageTokensFromContent(message.Content)
+	}
+	if request.System != nil {
+		if systemBlocks, ok := request.System.([]any); ok {
+			total += countClaudeFileImageTokensFromBlocks(systemBlocks)
+		}
+	}
+	return total
+}
+
+// countClaudeFileImageTokensFromContent walks a Claude message content and counts file-based images.
+// Parameters: content is the Claude message content (string or blocks).
+// Returns: the estimated token count for file-based images in the content.
+func countClaudeFileImageTokensFromContent(content any) int {
+	switch typed := content.(type) {
+	case []any:
+		return countClaudeFileImageTokensFromBlocks(typed)
+	default:
+		return 0
+	}
+}
+
+// countClaudeFileImageTokensFromBlocks counts file-based image blocks in structured content blocks.
+// Parameters: blocks is the list of structured content blocks.
+// Returns: the estimated token count for file-based images in the blocks.
+func countClaudeFileImageTokensFromBlocks(blocks []any) int {
+	total := 0
+	for _, block := range blocks {
+		blockMap, ok := block.(map[string]any)
+		if !ok {
+			continue
+		}
+		blockType, _ := blockMap["type"].(string)
+		if blockType == "tool_result" || blockType == "search_result" {
+			total += countClaudeFileImageTokensFromContent(blockMap["content"])
+			continue
+		}
+		if blockType != "image" {
+			continue
+		}
+		source, ok := blockMap["source"].(map[string]any)
+		if !ok {
+			continue
+		}
+		sourceType, _ := source["type"].(string)
+		if sourceType == "file" {
+			total += claudeFileImageFallbackTokens
+			continue
+		}
+		if sourceType == "" {
+			if _, exists := source["file_id"]; exists {
+				total += claudeFileImageFallbackTokens
+				continue
+			}
+			if _, exists := source["file"]; exists {
+				total += claudeFileImageFallbackTokens
+			}
+		}
+	}
+	return total
 }
 
 // countClaudeToolsTokens estimates tokens for Claude tools.
+// Only server-injected native MCP tools can defer admission of their schema.
+// Caller loading hints are preserved on the wire but never establish billing trust.
 func countClaudeToolsTokens(ctx context.Context, tools []relaymodel.ClaudeTool, model string) int {
 	totalTokens := 0
 
 	for _, tool := range tools {
+		// Provenance is internal-only; a caller cannot exempt a forwarded schema.
+		if tool.TrustedDeferredLoading && tool.DeferLoading != nil && *tool.DeferLoading {
+			continue
+		}
+
 		// Count tokens for tool name and description
 		totalTokens += openai.CountTokenText(tool.Name, model)
 		totalTokens += openai.CountTokenText(tool.Description, model)
@@ -117,49 +232,10 @@ func convertClaudeToOpenAIForTokenCounting(request *ClaudeMessagesRequest) *rela
 			// Simple string content
 			openaiMessage.Content = content
 		case []any:
-			// Structured content blocks - convert to OpenAI format
-			var contentParts []relaymodel.MessageContent
-			for _, block := range content {
-				if blockMap, ok := block.(map[string]any); ok {
-					if blockType, exists := blockMap["type"]; exists {
-						switch blockType {
-						case "text":
-							if text, exists := blockMap["text"]; exists {
-								if textStr, ok := text.(string); ok {
-									contentParts = append(contentParts, relaymodel.MessageContent{
-										Type: "text",
-										Text: &textStr,
-									})
-								}
-							}
-						case "image":
-							if source, exists := blockMap["source"]; exists {
-								if sourceMap, ok := source.(map[string]any); ok {
-									imageURL := relaymodel.ImageURL{}
-									if mediaType, exists := sourceMap["media_type"]; exists {
-										if data, exists := sourceMap["data"]; exists {
-											if dataStr, ok := data.(string); ok {
-												// Convert to data URL format for token counting
-												imageURL.Url = fmt.Sprintf("data:%s;base64,%s", mediaType, dataStr)
-											}
-										}
-									} else if url, exists := sourceMap["url"]; exists {
-										if urlStr, ok := url.(string); ok {
-											imageURL.Url = urlStr
-										}
-									}
-									contentParts = append(contentParts, relaymodel.MessageContent{
-										Type:     "image_url",
-										ImageURL: &imageURL,
-									})
-								}
-							}
-						}
-					}
-				}
-			}
-			if len(contentParts) > 0 {
-				openaiMessage.Content = contentParts
+			// Structured content blocks: text, images (including those nested in
+			// tool results) and every other forwarded block are projected for counting.
+			if parts := claudeContentTokenParts(content); len(parts) > 0 {
+				openaiMessage.Content = parts
 			}
 		default:
 			// Fallback: convert to string
@@ -172,6 +248,34 @@ func convertClaudeToOpenAIForTokenCounting(request *ClaudeMessagesRequest) *rela
 	}
 
 	return openaiRequest
+}
+
+// claudeImageCountingURL converts an inline or URL Claude image block into the
+// image URL and detail used for estimation. It reports false for file-backed
+// or malformed sources, which countClaudeFileImageTokens handles separately.
+func claudeImageCountingURL(block map[string]any) (*relaymodel.ImageURL, bool) {
+	source, ok := block["source"].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	imageURL := &relaymodel.ImageURL{}
+	sourceType, _ := source["type"].(string)
+	data, hasData := source["data"].(string)
+	url, hasURL := source["url"].(string)
+	switch {
+	case sourceType == "url" && hasURL:
+		imageURL.Url = url
+	case hasData && data != "":
+		// Convert to data URL format for token counting. A missing or malformed
+		// media type fails measurement and keeps the conservative allowance.
+		imageURL.Url = fmt.Sprintf("data:%v;base64,%s", source["media_type"], data)
+	case hasURL:
+		imageURL.Url = url
+	}
+	if detail, ok := source["detail"].(string); ok {
+		imageURL.Detail = detail
+	}
+	return imageURL, imageURL.Url != ""
 }
 
 // convertClaudeToolsToOpenAI converts Claude tools to OpenAI format for token counting.
@@ -204,123 +308,4 @@ func convertClaudeToolsToOpenAI(claudeTools []relaymodel.ClaudeTool) []relaymode
 func calculateClaudeStructuredOutputCost(_ *ClaudeMessagesRequest, _ int, _ float64, _ float64) int64 {
 	// No surcharge for structured outputs
 	return 0
-}
-
-// calculateClaudeImageTokens calculates tokens for images in Claude Messages API.
-// According to Claude documentation: tokens = (width px * height px) / 750
-func calculateClaudeImageTokens(ctx context.Context, request *ClaudeMessagesRequest) int {
-	logger := gmw.GetLogger(ctx)
-	totalImageTokens := 0
-
-	// Process messages for images
-	for _, message := range request.Messages {
-		switch content := message.Content.(type) {
-		case []any:
-			// Handle content blocks (text, image, etc.)
-			for _, block := range content {
-				if blockMap, ok := block.(map[string]any); ok {
-					if blockType, exists := blockMap["type"]; exists && blockType == "image" {
-						imageTokens := calculateSingleImageTokens(ctx, blockMap)
-						totalImageTokens += imageTokens
-					}
-				}
-			}
-		}
-	}
-
-	// Process system prompt for images (if it contains structured content)
-	if request.System != nil {
-		if systemBlocks, ok := request.System.([]any); ok {
-			for _, block := range systemBlocks {
-				if blockMap, ok := block.(map[string]any); ok {
-					if blockType, exists := blockMap["type"]; exists && blockType == "image" {
-						imageTokens := calculateSingleImageTokens(ctx, blockMap)
-						totalImageTokens += imageTokens
-					}
-				}
-			}
-		}
-	}
-
-	logger.Debug("calculated image tokens for Claude Messages", zap.Int("image_tokens", totalImageTokens))
-	return totalImageTokens
-}
-
-// calculateSingleImageTokens calculates tokens for a single image block.
-func calculateSingleImageTokens(ctx context.Context, imageBlock map[string]any) int {
-	logger := gmw.GetLogger(ctx)
-
-	source, exists := imageBlock["source"]
-	if !exists {
-		return 0
-	}
-
-	sourceMap, ok := source.(map[string]any)
-	if !ok {
-		return 0
-	}
-
-	sourceType, exists := sourceMap["type"]
-	if !exists {
-		return 0
-	}
-
-	switch sourceType {
-	case "base64":
-		if data, exists := sourceMap["data"]; exists {
-			if dataStr, ok := data.(string); ok {
-				estimatedTokens := min(max(len(dataStr)/1000, 50), 2000)
-				logger.Debug("estimated tokens for base64 image",
-					zap.Int("tokens", estimatedTokens),
-					zap.Int("data_length", len(dataStr)),
-				)
-				return estimatedTokens
-			}
-		}
-
-	case "url":
-		estimatedTokens := 853
-		logger.Debug("estimated tokens for URL image", zap.Int("tokens", estimatedTokens))
-		return estimatedTokens
-
-	case "file":
-		estimatedTokens := 853
-		logger.Debug("estimated tokens for file image", zap.Int("tokens", estimatedTokens))
-		return estimatedTokens
-	}
-
-	return 0
-}
-
-// estimateTokensFromMessages provides a simple character-based token estimation.
-// This is a fallback when proper tokenization is not available.
-func estimateTokensFromMessages(messages []relaymodel.Message) int {
-	totalChars := 0
-
-	for _, message := range messages {
-		// Count role characters
-		totalChars += len(message.Role)
-
-		// Count content characters
-		switch content := message.Content.(type) {
-		case string:
-			totalChars += len(content)
-		case []relaymodel.MessageContent:
-			for _, part := range content {
-				if part.Type == "text" && part.Text != nil {
-					totalChars += len(*part.Text)
-				}
-				// Images are counted separately in calculateClaudeImageTokens
-			}
-		default:
-			// Fallback: convert to string and count
-			if contentBytes, err := json.Marshal(content); err == nil {
-				totalChars += len(contentBytes)
-			}
-		}
-	}
-
-	// Rough estimation: 4 characters per token (this is a simplification)
-	estimatedTokens := max(totalChars/4, 1)
-	return estimatedTokens
 }

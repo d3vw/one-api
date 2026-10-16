@@ -2,28 +2,22 @@ package aws
 
 import (
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
-	"github.com/Laisky/zap"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/relay/adaptor/aws/internal/streamfinalizer"
-	"github.com/songquanpeng/one-api/relay/adaptor/aws/utils"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/common/tracing"
+	"github.com/Laisky/one-api/relay/adaptor/aws/utils"
+	relaymodel "github.com/Laisky/one-api/relay/model"
 )
 
 // AwsModelIDMap maps friendly Qwen model names to AWS Bedrock model IDs.
@@ -187,9 +181,10 @@ func Handler(c *gin.Context, awsCli *bedrockruntime.Client, modelName string) (*
 		return utils.WrapErr(errors.Wrap(err, "convert to converse request")), nil
 	}
 
-	awsResp, err := awsCli.Converse(gmw.Ctx(c), converseReq)
+	utils.MarkInvocation(c)
+	awsResp, err := awsCli.Converse(gmw.Ctx(c), converseReq, utils.NoInferenceRetry)
 	if err != nil {
-		return utils.WrapErr(errors.Wrap(err, "Converse")), nil
+		return utils.InvocationError(c, errors.Wrap(err, "Converse")), nil
 	}
 
 	qwenResp := convertConverseResponseToQwen(c, awsResp, modelName)
@@ -197,249 +192,6 @@ func Handler(c *gin.Context, awsCli *bedrockruntime.Client, modelName string) (*
 	usage := qwenResp.Usage
 
 	c.JSON(http.StatusOK, qwenResp)
-	return nil, &usage
-}
-
-// StreamHandler processes streaming chat completion requests for Qwen models.
-//
-// This function handles real-time streaming responses from Qwen3 Coder models
-// through AWS Bedrock's Converse API. It provides progressive content delivery
-// with support for:
-//
-//   - Text streaming with incremental token delivery
-//   - Tool calling with streaming argument generation
-//   - Multiple concurrent tool calls tracked by block index
-//   - Usage statistics collected at stream completion
-//
-// The function processes AWS Bedrock stream events and converts them to
-// OpenAI-compatible Server-Sent Events (SSE) format for client consumption.
-// Tool calls are fully supported in streaming mode, with tool names announced
-// first followed by incremental argument delivery.
-//
-// Parameters:
-//   - c: Gin context for streaming response writing
-//   - awsCli: AWS Bedrock Runtime client for streaming API calls
-//
-// Returns:
-//   - *relaymodel.ErrorWithStatusCode: Error with HTTP status code if streaming fails
-//   - *relaymodel.Usage: Token usage statistics collected at stream completion
-func StreamHandler(c *gin.Context, awsCli *bedrockruntime.Client) (*relaymodel.ErrorWithStatusCode, *relaymodel.Usage) {
-	lg := gmw.GetLogger(c)
-	createdTime := helper.GetTimestamp()
-	awsModelName, err := awsModelID(c.GetString(ctxkey.RequestModel))
-	if err != nil {
-		return utils.WrapErr(errors.Wrap(err, "awsModelID")), nil
-	}
-	awsModelName = utils.ConvertModelID2CrossRegionProfile(gmw.Ctx(c), awsModelName, awsCli.Options().Region)
-
-	qwenReq, ok := c.Get(ctxkey.ConvertedRequest)
-	if !ok {
-		return utils.WrapErr(errors.New("request not found")), nil
-	}
-
-	converseReq, err := convertQwenToConverseStreamRequest(qwenReq.(*Request), awsModelName)
-	if err != nil {
-		return utils.WrapErr(errors.Wrap(err, "convert to converse request")), nil
-	}
-
-	awsResp, err := awsCli.ConverseStream(gmw.Ctx(c), converseReq)
-	if err != nil {
-		return utils.WrapErr(errors.Wrap(err, "ConverseStream")), nil
-	}
-	stream := awsResp.GetStream()
-	defer stream.Close()
-
-	common.SetEventStreamHeaders(c)
-
-	var usage relaymodel.Usage
-	var id string
-	toolCallsMap := make(map[int32]*QwenToolCallResponse)
-	finalizer := streamfinalizer.NewFinalizer(
-		c.GetString(ctxkey.RequestModel),
-		createdTime,
-		&usage,
-		lg,
-		func(payload []byte) bool {
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(payload)})
-			return true
-		},
-	)
-
-	c.Stream(func(w io.Writer) bool {
-		event, ok := <-stream.Events()
-		if !ok {
-			if !finalizer.FinalizeOnClose() {
-				return false
-			}
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
-			return false
-		}
-
-		switch v := event.(type) {
-		case *types.ConverseStreamOutputMemberMessageStart:
-			id = fmt.Sprintf("chatcmpl-oneapi-%s", tracing.GetTraceIDFromContext(c))
-			finalizer.SetID(id)
-			return true
-
-		case *types.ConverseStreamOutputMemberContentBlockStart:
-			if v.Value.Start != nil {
-				switch startValue := v.Value.Start.(type) {
-				case *types.ContentBlockStartMemberToolUse:
-					if v.Value.ContentBlockIndex == nil {
-						return true
-					}
-					blockIndex := *v.Value.ContentBlockIndex
-					toolUseStart := startValue.Value
-					if toolUseStart.ToolUseId != nil && toolUseStart.Name != nil {
-						toolCallsMap[blockIndex] = &QwenToolCallResponse{
-							ID:   *toolUseStart.ToolUseId,
-							Type: "function",
-							Function: QwenToolFunction{
-								Name:      *toolUseStart.Name,
-								Arguments: "",
-							},
-						}
-
-						response := &openai.ChatCompletionsStreamResponse{
-							Id:      id,
-							Object:  "chat.completion.chunk",
-							Created: createdTime,
-							Model:   c.GetString(ctxkey.RequestModel),
-							Choices: []openai.ChatCompletionsStreamResponseChoice{
-								{
-									Index: 0,
-									Delta: relaymodel.Message{
-										Role: "assistant",
-										ToolCalls: []relaymodel.Tool{
-											{
-												Id:   toolCallsMap[blockIndex].ID,
-												Type: toolCallsMap[blockIndex].Type,
-												Function: &relaymodel.Function{
-													Name: toolCallsMap[blockIndex].Function.Name,
-												},
-												Index: aws.Int(int(blockIndex)),
-											},
-										},
-									},
-								},
-							},
-						}
-
-						jsonStr, err := json.Marshal(response)
-						if err != nil {
-							lg.Error("error marshalling stream response", zap.Error(err))
-							return true
-						}
-						c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
-					}
-				}
-			}
-			return true
-
-		case *types.ConverseStreamOutputMemberContentBlockDelta:
-			if v.Value.Delta != nil {
-				var response *openai.ChatCompletionsStreamResponse
-
-				switch deltaValue := v.Value.Delta.(type) {
-				case *types.ContentBlockDeltaMemberText:
-					if textDelta := deltaValue.Value; textDelta != "" {
-						response = &openai.ChatCompletionsStreamResponse{
-							Id:      id,
-							Object:  "chat.completion.chunk",
-							Created: createdTime,
-							Model:   c.GetString(ctxkey.RequestModel),
-							Choices: []openai.ChatCompletionsStreamResponseChoice{
-								{
-									Index: 0,
-									Delta: relaymodel.Message{
-										Role:    "assistant",
-										Content: textDelta,
-									},
-								},
-							},
-						}
-					}
-				case *types.ContentBlockDeltaMemberReasoningContent:
-					if deltaValue.Value != nil {
-						switch reasoningDelta := deltaValue.Value.(type) {
-						case *types.ReasoningContentBlockDeltaMemberText:
-							if reasoningText := reasoningDelta.Value; reasoningText != "" {
-								response = &openai.ChatCompletionsStreamResponse{
-									Id:      id,
-									Object:  "chat.completion.chunk",
-									Created: createdTime,
-									Model:   c.GetString(ctxkey.RequestModel),
-									Choices: []openai.ChatCompletionsStreamResponseChoice{
-										{
-											Index: 0,
-											Delta: relaymodel.Message{
-												Role:             "assistant",
-												ReasoningContent: &reasoningText,
-											},
-										},
-									},
-								}
-							}
-						}
-					}
-				case *types.ContentBlockDeltaMemberToolUse:
-					if v.Value.ContentBlockIndex == nil || deltaValue.Value.Input == nil {
-						break
-					}
-					blockIndex := *v.Value.ContentBlockIndex
-					if tool, exists := toolCallsMap[blockIndex]; exists {
-						tool.Function.Arguments += *deltaValue.Value.Input
-
-						response = &openai.ChatCompletionsStreamResponse{
-							Id:      id,
-							Object:  "chat.completion.chunk",
-							Created: createdTime,
-							Model:   c.GetString(ctxkey.RequestModel),
-							Choices: []openai.ChatCompletionsStreamResponseChoice{
-								{
-									Index: 0,
-									Delta: relaymodel.Message{
-										Role: "assistant",
-										ToolCalls: []relaymodel.Tool{
-											{
-												Index: aws.Int(int(blockIndex)),
-												Function: &relaymodel.Function{
-													Arguments: *deltaValue.Value.Input,
-												},
-											},
-										},
-									},
-								},
-							},
-						}
-					}
-				}
-
-				if response != nil {
-					jsonStr, err := json.Marshal(response)
-					if err != nil {
-						lg.Error("error marshalling stream response", zap.Error(err))
-						return true
-					}
-					c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
-				}
-			}
-			return true
-
-		case *types.ConverseStreamOutputMemberContentBlockStop:
-			return true
-
-		case *types.ConverseStreamOutputMemberMessageStop:
-			return finalizer.RecordStop(convertStopReason(string(v.Value.StopReason)))
-
-		case *types.ConverseStreamOutputMemberMetadata:
-			return finalizer.RecordMetadata(v.Value.Usage)
-
-		default:
-			return true
-		}
-	})
-
 	return nil, &usage
 }
 

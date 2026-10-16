@@ -3,15 +3,18 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Checkbox } from '@/components/ui/checkbox';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
+import { useNotifications } from '@/components/ui/notifications';
 import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { api } from '@/lib/api';
-import { zodResolver } from '@hookform/resolvers/zod';
+import { zodResolver } from '@/lib/zod-resolver';
 import { Info } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import * as z from 'zod';
+import { formatJSON, sanitizeJsonInput } from '../channels/helpers';
+import { OperationAdministrationCards, OperationQuotaCard } from './OperationSettingsCards';
 
 const operationSchema = z.object({
   QuotaForNewUser: z.number().min(0).default(0),
@@ -32,12 +35,48 @@ const operationSchema = z.object({
   ApproximateTokenEnabled: z.boolean().default(false),
 });
 
-type OperationForm = z.infer<typeof operationSchema>;
+/** OperationFormInput describes possibly omitted settings before schema defaults are applied. */
+export type OperationFormInput = z.input<typeof operationSchema>;
+/** OperationForm describes validated operation settings after schema defaults are applied. */
+export type OperationForm = z.output<typeof operationSchema>;
+
+export type GroupRatioIssue = { type: 'parse'; message: string } | { type: 'shape' } | { type: 'invalid-entries'; entries: string[] };
+
+const validateGroupRatioJSON = (raw: string): GroupRatioIssue | null => {
+  if (!raw.trim()) return { type: 'shape' };
+  try {
+    const parsed = JSON.parse(sanitizeJsonInput(raw));
+    if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+      return { type: 'shape' };
+    }
+    const invalid: string[] = [];
+    for (const [rawKey, rawValue] of Object.entries(parsed as Record<string, unknown>)) {
+      const keyLabel = rawKey.trim().length > 0 ? rawKey : '(empty key)';
+      if (rawKey.trim().length === 0) {
+        invalid.push(keyLabel);
+        continue;
+      }
+      if (typeof rawValue !== 'number' || !Number.isFinite(rawValue) || rawValue < 0) {
+        invalid.push(keyLabel);
+      }
+    }
+    if (invalid.length > 0) {
+      return { type: 'invalid-entries', entries: invalid };
+    }
+    return null;
+  } catch (error) {
+    return { type: 'parse', message: error instanceof Error ? error.message : 'Invalid JSON' };
+  }
+};
 
 export function OperationSettings() {
   const { t } = useTranslation();
+  const { notify } = useNotifications();
   const [loading, setLoading] = useState(true);
   const [historyTimestamp, setHistoryTimestamp] = useState('');
+  const [groupRatioText, setGroupRatioText] = useState('');
+  const [groupRatioOriginal, setGroupRatioOriginal] = useState('');
+  const [savingGroupRatio, setSavingGroupRatio] = useState(false);
 
   // Descriptions for each setting used on this page
   const descriptions = useMemo<Record<string, string>>(
@@ -67,7 +106,7 @@ export function OperationSettings() {
     [t]
   );
 
-  const form = useForm<OperationForm>({
+  const form = useForm<OperationFormInput, unknown, OperationForm>({
     resolver: zodResolver(operationSchema),
     defaultValues: {
       QuotaForNewUser: 0,
@@ -98,6 +137,13 @@ export function OperationSettings() {
         const formData: any = {};
         data.forEach((item: { key: string; value: string }) => {
           const key = item.key;
+          if (key === 'GroupRatio') {
+            const pretty = formatJSON(item.value || '');
+            const initial = pretty || item.value || '';
+            setGroupRatioText(initial);
+            setGroupRatioOriginal(initial);
+            return;
+          }
           if (key in form.getValues()) {
             if (key.endsWith('Enabled')) {
               formData[key] = item.value === 'true';
@@ -116,37 +162,99 @@ export function OperationSettings() {
     }
   };
 
-  const updateOption = async (key: string, value: string | number | boolean) => {
+  const persistOption = async (key: string, value: string | number | boolean) => {
     try {
       // Unified API call - complete URL with /api prefix
-      await api.put('/api/option/', { key, value: String(value) });
-      console.log(`Updated ${key}: ${value}`);
+      const response = await api.put('/api/option/', { key, value: String(value) });
+      if (!response.data?.success) {
+        throw new Error(response.data?.message || t('operation_settings.save_failed_generic'));
+      }
     } catch (error) {
       console.error(`Error updating ${key}:`, error);
+      throw error;
     }
   };
 
-  const onSubmitGroup = async (group: 'quota' | 'general' | 'monitor') => {
-    const values = form.getValues();
+  const updateOption = async (key: string, value: string | number | boolean) => {
+    await persistOption(key, value);
+  };
 
-    switch (group) {
-      case 'quota':
-        await updateOption('QuotaForNewUser', values.QuotaForNewUser);
-        await updateOption('QuotaForInviter', values.QuotaForInviter);
-        await updateOption('QuotaForInvitee', values.QuotaForInvitee);
-        await updateOption('PreConsumedQuota', values.PreConsumedQuota);
-        break;
-      case 'general':
-        await updateOption('TopUpLink', values.TopUpLink);
-        await updateOption('ChatLink', values.ChatLink);
-        await updateOption('QuotaPerUnit', values.QuotaPerUnit);
-        await updateOption('RetryTimes', values.RetryTimes);
-        break;
-      case 'monitor':
-        await updateOption('QuotaRemindThreshold', values.QuotaRemindThreshold);
-        await updateOption('ChannelDisableThreshold', values.ChannelDisableThreshold);
-        break;
+  const onSubmitGroup = async (group: 'quota' | 'general' | 'monitor') => {
+    const values = operationSchema.parse(form.getValues());
+
+    try {
+      switch (group) {
+        case 'quota':
+          await persistOption('QuotaForNewUser', values.QuotaForNewUser);
+          await persistOption('QuotaForInviter', values.QuotaForInviter);
+          await persistOption('QuotaForInvitee', values.QuotaForInvitee);
+          await persistOption('PreConsumedQuota', values.PreConsumedQuota);
+          break;
+        case 'general':
+          await persistOption('TopUpLink', values.TopUpLink);
+          await persistOption('ChatLink', values.ChatLink);
+          await persistOption('QuotaPerUnit', values.QuotaPerUnit);
+          await persistOption('RetryTimes', values.RetryTimes);
+          break;
+        case 'monitor':
+          await persistOption('QuotaRemindThreshold', values.QuotaRemindThreshold);
+          await persistOption('ChannelDisableThreshold', values.ChannelDisableThreshold);
+          break;
+      }
+
+      notify({
+        type: 'success',
+        title: t('operation_settings.save_success_title'),
+        message: t('operation_settings.save_success_message'),
+      });
+    } catch (error: any) {
+      notify({
+        type: 'error',
+        title: t('operation_settings.save_failed_title'),
+        message: error?.response?.data?.message || error?.message || t('operation_settings.save_failed_generic'),
+      });
     }
+  };
+
+  const groupRatioIssue = useMemo(() => validateGroupRatioJSON(groupRatioText), [groupRatioText]);
+  const groupRatioDirty = groupRatioText !== groupRatioOriginal;
+
+  const saveGroupRatio = async () => {
+    const issue = validateGroupRatioJSON(groupRatioText);
+    if (issue) {
+      notify({
+        type: 'error',
+        title: t('operation_settings.group_ratio.save_failed'),
+        message: t('operation_settings.group_ratio.fix_errors_first'),
+      });
+      return;
+    }
+    setSavingGroupRatio(true);
+    try {
+      const sanitized = JSON.stringify(JSON.parse(sanitizeJsonInput(groupRatioText)));
+      await persistOption('GroupRatio', sanitized);
+      const pretty = formatJSON(sanitized) || sanitized;
+      setGroupRatioText(pretty);
+      setGroupRatioOriginal(pretty);
+      notify({
+        type: 'success',
+        title: t('operation_settings.group_ratio.saved_success'),
+        message: t('operation_settings.group_ratio.saved_message'),
+      });
+    } catch (error: any) {
+      const errMsg = error?.response?.data?.message || error?.message || 'Unknown error';
+      notify({
+        type: 'error',
+        title: t('operation_settings.group_ratio.save_failed'),
+        message: String(errMsg),
+      });
+    } finally {
+      setSavingGroupRatio(false);
+    }
+  };
+
+  const formatGroupRatio = () => {
+    setGroupRatioText((current) => formatJSON(current) || current);
   };
 
   const deleteHistoryLogs = async () => {
@@ -157,12 +265,25 @@ export function OperationSettings() {
       const res = await api.delete(`/api/log/?target_timestamp=${timestamp}`);
       const { success, message, data } = res.data;
       if (success) {
-        console.log(t('operation_settings.logs.cleared_success', { count: data }));
+        notify({
+          type: 'success',
+          title: t('operation_settings.logs.clear_success_title'),
+          message: data || t('operation_settings.logs.clear_success_message'),
+        });
       } else {
-        console.error(t('operation_settings.logs.clear_failed', { message }));
+        notify({
+          type: 'error',
+          title: t('operation_settings.logs.clear_failed_title'),
+          message: message || t('operation_settings.logs.clear_failed_message'),
+        });
       }
     } catch (error) {
       console.error('Error clearing logs:', error);
+      notify({
+        type: 'error',
+        title: t('operation_settings.logs.clear_failed_title'),
+        message: error instanceof Error ? error.message : t('operation_settings.logs.clear_failed_message'),
+      });
     }
   };
 
@@ -189,125 +310,7 @@ export function OperationSettings() {
   return (
     <TooltipProvider>
       <div className="space-y-6">
-        {/* Quota Settings */}
-        <Card>
-          <CardHeader>
-            <CardTitle>{t('operation_settings.quota.title')}</CardTitle>
-            <CardDescription>{t('operation_settings.quota.description')}</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <Form {...form}>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <FormField
-                  control={form.control}
-                  name="QuotaForNewUser"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel className="flex items-center gap-2">
-                        {t('operation_settings.quota.quota_for_new_user')}
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button type="button" className="text-muted-foreground hover:text-foreground" aria-label={t('common.info')}>
-                              <Info className="h-4 w-4" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
-                            {descriptions.QuotaForNewUser}
-                          </TooltipContent>
-                        </Tooltip>
-                      </FormLabel>
-                      <FormControl>
-                        <Input type="number" {...field} onChange={(e) => field.onChange(Number(e.target.value))} />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="QuotaForInviter"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel className="flex items-center gap-2">
-                        {t('operation_settings.quota.quota_for_inviter')}
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button type="button" className="text-muted-foreground hover:text-foreground" aria-label={t('common.info')}>
-                              <Info className="h-4 w-4" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
-                            {descriptions.QuotaForInviter}
-                          </TooltipContent>
-                        </Tooltip>
-                      </FormLabel>
-                      <FormControl>
-                        <Input type="number" {...field} onChange={(e) => field.onChange(Number(e.target.value))} />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="QuotaForInvitee"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel className="flex items-center gap-2">
-                        {t('operation_settings.quota.quota_for_invitee')}
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button type="button" className="text-muted-foreground hover:text-foreground" aria-label={t('common.info')}>
-                              <Info className="h-4 w-4" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
-                            {descriptions.QuotaForInvitee}
-                          </TooltipContent>
-                        </Tooltip>
-                      </FormLabel>
-                      <FormControl>
-                        <Input type="number" {...field} onChange={(e) => field.onChange(Number(e.target.value))} />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-
-                <FormField
-                  control={form.control}
-                  name="PreConsumedQuota"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel className="flex items-center gap-2">
-                        {t('operation_settings.quota.pre_consumed_quota')}
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button type="button" className="text-muted-foreground hover:text-foreground" aria-label={t('common.info')}>
-                              <Info className="h-4 w-4" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
-                            {descriptions.PreConsumedQuota}
-                          </TooltipContent>
-                        </Tooltip>
-                      </FormLabel>
-                      <FormControl>
-                        <Input type="number" {...field} onChange={(e) => field.onChange(Number(e.target.value))} />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              </div>
-              <div className="mt-4">
-                <Button onClick={() => onSubmitGroup('quota')}>{t('operation_settings.quota.save')}</Button>
-              </div>
-            </Form>
-          </CardContent>
-        </Card>
+        <OperationQuotaCard t={t} form={form} descriptions={descriptions} onSave={() => onSubmitGroup('quota')} />
 
         {/* General Settings */}
         <Card>
@@ -331,7 +334,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.TopUpLink}
                           </TooltipContent>
                         </Tooltip>
@@ -357,7 +360,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.ChatLink}
                           </TooltipContent>
                         </Tooltip>
@@ -383,7 +386,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.QuotaPerUnit}
                           </TooltipContent>
                         </Tooltip>
@@ -409,7 +412,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.RetryTimes}
                           </TooltipContent>
                         </Tooltip>
@@ -434,9 +437,18 @@ export function OperationSettings() {
                       <FormControl>
                         <Checkbox
                           checked={field.value}
-                          onCheckedChange={(checked) => {
+                          onCheckedChange={async (checked) => {
                             field.onChange(checked);
-                            updateOption('LogConsumeEnabled', checked);
+                            try {
+                              await updateOption('LogConsumeEnabled', checked);
+                            } catch (error: any) {
+                              field.onChange(!checked);
+                              notify({
+                                type: 'error',
+                                title: t('operation_settings.save_failed_title'),
+                                message: error?.response?.data?.message || error?.message || t('operation_settings.save_failed_generic'),
+                              });
+                            }
                           }}
                         />
                       </FormControl>
@@ -448,7 +460,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.LogConsumeEnabled}
                           </TooltipContent>
                         </Tooltip>
@@ -465,9 +477,18 @@ export function OperationSettings() {
                       <FormControl>
                         <Checkbox
                           checked={field.value}
-                          onCheckedChange={(checked) => {
+                          onCheckedChange={async (checked) => {
                             field.onChange(checked);
-                            updateOption('DisplayInCurrencyEnabled', checked);
+                            try {
+                              await updateOption('DisplayInCurrencyEnabled', checked);
+                            } catch (error: any) {
+                              field.onChange(!checked);
+                              notify({
+                                type: 'error',
+                                title: t('operation_settings.save_failed_title'),
+                                message: error?.response?.data?.message || error?.message || t('operation_settings.save_failed_generic'),
+                              });
+                            }
                           }}
                         />
                       </FormControl>
@@ -479,7 +500,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.DisplayInCurrencyEnabled}
                           </TooltipContent>
                         </Tooltip>
@@ -496,9 +517,18 @@ export function OperationSettings() {
                       <FormControl>
                         <Checkbox
                           checked={field.value}
-                          onCheckedChange={(checked) => {
+                          onCheckedChange={async (checked) => {
                             field.onChange(checked);
-                            updateOption('DisplayTokenStatEnabled', checked);
+                            try {
+                              await updateOption('DisplayTokenStatEnabled', checked);
+                            } catch (error: any) {
+                              field.onChange(!checked);
+                              notify({
+                                type: 'error',
+                                title: t('operation_settings.save_failed_title'),
+                                message: error?.response?.data?.message || error?.message || t('operation_settings.save_failed_generic'),
+                              });
+                            }
                           }}
                         />
                       </FormControl>
@@ -510,7 +540,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.DisplayTokenStatEnabled}
                           </TooltipContent>
                         </Tooltip>
@@ -527,9 +557,18 @@ export function OperationSettings() {
                       <FormControl>
                         <Checkbox
                           checked={field.value}
-                          onCheckedChange={(checked) => {
+                          onCheckedChange={async (checked) => {
                             field.onChange(checked);
-                            updateOption('ApproximateTokenEnabled', checked);
+                            try {
+                              await updateOption('ApproximateTokenEnabled', checked);
+                            } catch (error: any) {
+                              field.onChange(!checked);
+                              notify({
+                                type: 'error',
+                                title: t('operation_settings.save_failed_title'),
+                                message: error?.response?.data?.message || error?.message || t('operation_settings.save_failed_generic'),
+                              });
+                            }
                           }}
                         />
                       </FormControl>
@@ -541,7 +580,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.ApproximateTokenEnabled}
                           </TooltipContent>
                         </Tooltip>
@@ -580,7 +619,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.QuotaRemindThreshold}
                           </TooltipContent>
                         </Tooltip>
@@ -606,7 +645,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.ChannelDisableThreshold}
                           </TooltipContent>
                         </Tooltip>
@@ -631,9 +670,18 @@ export function OperationSettings() {
                       <FormControl>
                         <Checkbox
                           checked={field.value}
-                          onCheckedChange={(checked) => {
+                          onCheckedChange={async (checked) => {
                             field.onChange(checked);
-                            updateOption('AutomaticDisableChannelEnabled', checked);
+                            try {
+                              await updateOption('AutomaticDisableChannelEnabled', checked);
+                            } catch (error: any) {
+                              field.onChange(!checked);
+                              notify({
+                                type: 'error',
+                                title: t('operation_settings.save_failed_title'),
+                                message: error?.response?.data?.message || error?.message || t('operation_settings.save_failed_generic'),
+                              });
+                            }
                           }}
                         />
                       </FormControl>
@@ -645,7 +693,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.AutomaticDisableChannelEnabled}
                           </TooltipContent>
                         </Tooltip>
@@ -662,9 +710,18 @@ export function OperationSettings() {
                       <FormControl>
                         <Checkbox
                           checked={field.value}
-                          onCheckedChange={(checked) => {
+                          onCheckedChange={async (checked) => {
                             field.onChange(checked);
-                            updateOption('AutomaticEnableChannelEnabled', checked);
+                            try {
+                              await updateOption('AutomaticEnableChannelEnabled', checked);
+                            } catch (error: any) {
+                              field.onChange(!checked);
+                              notify({
+                                type: 'error',
+                                title: t('operation_settings.save_failed_title'),
+                                message: error?.response?.data?.message || error?.message || t('operation_settings.save_failed_generic'),
+                              });
+                            }
                           }}
                         />
                       </FormControl>
@@ -676,7 +733,7 @@ export function OperationSettings() {
                               <Info className="h-4 w-4" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent side="top" align="start" className="max-w-[320px]">
+                          <TooltipContent side="top" align="start" className="max-w-[380px] whitespace-pre-line">
                             {descriptions.AutomaticEnableChannelEnabled}
                           </TooltipContent>
                         </Tooltip>
@@ -693,22 +750,19 @@ export function OperationSettings() {
           </CardContent>
         </Card>
 
-        {/* Log Management */}
-        <Card>
-          <CardHeader>
-            <CardTitle>{t('operation_settings.logs.title')}</CardTitle>
-            <CardDescription>{t('operation_settings.logs.description')}</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="flex items-center space-x-4">
-              <Input type="date" value={historyTimestamp} onChange={(e) => setHistoryTimestamp(e.target.value)} className="w-auto" />
-              <Button variant="destructive" onClick={deleteHistoryLogs}>
-                {t('operation_settings.logs.clear_button')}
-              </Button>
-            </div>
-            <p className="text-sm text-muted-foreground mt-2">{t('operation_settings.logs.clear_warning')}</p>
-          </CardContent>
-        </Card>
+        <OperationAdministrationCards
+          t={t}
+          groupRatioText={groupRatioText}
+          groupRatioIssue={groupRatioIssue}
+          groupRatioDirty={groupRatioDirty}
+          savingGroupRatio={savingGroupRatio}
+          onGroupRatioTextChange={setGroupRatioText}
+          onFormatGroupRatio={formatGroupRatio}
+          onSaveGroupRatio={saveGroupRatio}
+          historyTimestamp={historyTimestamp}
+          onHistoryTimestampChange={setHistoryTimestamp}
+          onDeleteHistoryLogs={deleteHistoryLogs}
+        />
       </div>
     </TooltipProvider>
   );

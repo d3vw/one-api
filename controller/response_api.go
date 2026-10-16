@@ -5,21 +5,22 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/monitor"
-	rcontroller "github.com/songquanpeng/one-api/relay/controller"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/monitor"
+	rcontroller "github.com/Laisky/one-api/relay/controller"
+	metalib "github.com/Laisky/one-api/relay/meta"
 )
 
 func RelayResponseGet(c *gin.Context) {
 	meta := metalib.GetByContext(c)
 	startTime := time.Now()
 
-	PrometheusMonitor.RecordChannelRequest(meta, startTime)
+	defer PrometheusMonitor.RecordChannelRequest(meta)()
 
 	if bizErr := rcontroller.RelayResponseAPIGetHelper(c); bizErr != nil {
 		PrometheusMonitor.RecordRelayRequest(c, meta, startTime, false, 0, 0, 0)
 		monitor.Emit(meta.ChannelId, false)
+		logRelayStateBizError(c, "response_get", bizErr)
 
 		requestId := c.GetString(helper.RequestIdKey)
 		bizErr.Error.Message = helper.MessageWithRequestId(bizErr.Error.Message, requestId)
@@ -35,11 +36,12 @@ func RelayResponseDelete(c *gin.Context) {
 	meta := metalib.GetByContext(c)
 	startTime := time.Now()
 
-	PrometheusMonitor.RecordChannelRequest(meta, startTime)
+	defer PrometheusMonitor.RecordChannelRequest(meta)()
 
 	if bizErr := rcontroller.RelayResponseAPIDeleteHelper(c); bizErr != nil {
 		PrometheusMonitor.RecordRelayRequest(c, meta, startTime, false, 0, 0, 0)
 		monitor.Emit(meta.ChannelId, false)
+		logRelayStateBizError(c, "response_delete", bizErr)
 
 		requestId := c.GetString(helper.RequestIdKey)
 		bizErr.Error.Message = helper.MessageWithRequestId(bizErr.Error.Message, requestId)
@@ -55,11 +57,12 @@ func RelayResponseCancel(c *gin.Context) {
 	meta := metalib.GetByContext(c)
 	startTime := time.Now()
 
-	PrometheusMonitor.RecordChannelRequest(meta, startTime)
+	defer PrometheusMonitor.RecordChannelRequest(meta)()
 
 	if bizErr := rcontroller.RelayResponseAPICancelHelper(c); bizErr != nil {
 		PrometheusMonitor.RecordRelayRequest(c, meta, startTime, false, 0, 0, 0)
 		monitor.Emit(meta.ChannelId, false)
+		logRelayStateBizError(c, "response_cancel", bizErr)
 
 		requestId := c.GetString(helper.RequestIdKey)
 		bizErr.Error.Message = helper.MessageWithRequestId(bizErr.Error.Message, requestId)

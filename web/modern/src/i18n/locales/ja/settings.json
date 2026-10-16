@@ -21,10 +21,31 @@
       "top_up_link": "チャージリンク",
       "top_up_link_desc": "ユーザーがクォータを購入・チャージするための外部リンクです。"
     },
+    "group_ratio": {
+      "description": "チャネルグループごとの課金倍率を設定します。新しいグループはここにエントリを追加するだけで作成できます。",
+      "fix_errors_first": "保存する前に JSON のエラーを修正してください。",
+      "format": "JSON を整形",
+      "help": "キーがグループ名、値が基本価格に対する倍率となる JSON オブジェクトです（例: vip が 0.8 なら 20% 割引）。",
+      "invalid_entries": "次のグループは、空でないキーと 0 以上の数値を指定する必要があります: {{keys}}",
+      "invalid_json": "JSON 解析エラー: {{message}}",
+      "label": "グループ倍率 (JSON)",
+      "save": "グループ倍率を保存",
+      "save_failed": "グループ倍率の保存に失敗しました",
+      "saved_message": "グループ倍率を更新しました。",
+      "saved_success": "保存しました",
+      "saving": "保存中...",
+      "shape_invalid": "グループ倍率は { \"グループ名\": 倍率 } の形式の JSON オブジェクトである必要があります。",
+      "title": "グループと倍率",
+      "unsaved": "未保存の変更があります"
+    },
     "loading": "運用設定を読み込み中...",
     "logs": {
       "clear_button": "この日付以前のログを削除",
       "clear_failed": "ログの削除に失敗しました: {{message}}",
+      "clear_failed_message": "ログの削除に失敗しました。",
+      "clear_failed_title": "削除に失敗しました",
+      "clear_success_message": "履歴ログを削除しました。",
+      "clear_success_title": "ログを削除しました",
       "clear_warning": "選択した日付より前のログはすべて完全に削除されます。",
       "cleared_success": "{{count}} 件のログを削除しました！",
       "description": "保存領域を確保するため、古いログを削除します",
@@ -32,11 +53,11 @@
     },
     "monitoring": {
       "automatic_disable_channel": "チャネル自動停止",
-      "automatic_disable_channel_desc": "失敗が続くチャネルを自動的に無効化します。",
+      "automatic_disable_channel_desc": "認証・クォータ・権限のエラーでヘルスチェックが失敗した場合、上流に接続できない場合、または下記の応答時間しきい値を超えた場合に、チャネルを自動的に無効化します。単発の上流 5xx では無効化されません。\n\nヘルスチェックは各チャネルの Testing Model（または最も安価なチャット形式モデル）でプローブします。SKIP に設定されたチャネル、およびチャット形式モデルを持たないチャネルはスキップされ、無効化されることはありません。",
       "automatic_enable_channel": "チャネル自動再開",
-      "automatic_enable_channel_desc": "状態が回復した無効化済みチャネルを自動で再有効化します。",
+      "automatic_enable_channel_desc": "無効化されたチャネルのヘルスチェックが再び成功したとき、自動的に有効化します。スキップされたチャネルはプローブされないため、自動的に再有効化されることはありません。",
       "channel_disable_threshold": "無効化の閾値",
-      "channel_disable_threshold_desc": "チャネルを自動停止する失敗率（%）です。既定値は 5%。",
+      "channel_disable_threshold_desc": "チャネルのヘルスチェックにおける応答時間の上限（**秒**）。これを超えるチャネルは、プローブが成功していても無効化されます。既定は 5 秒、0 で遅延チェックを無効化します。失敗率ではありません。",
       "description": "監視閾値とチャネル管理を設定します",
       "quota_remind_threshold": "クォータ警告閾値",
       "quota_remind_threshold_desc": "残りクォータがこの値を下回るとユーザーへ通知されます。",
@@ -55,7 +76,11 @@
       "quota_for_new_user_desc": "新しく登録したユーザーに付与される初期クォータです。",
       "save": "クォータ設定を保存",
       "title": "クォータ設定"
-    }
+    },
+    "save_failed_generic": "設定の保存に失敗しました。",
+    "save_failed_title": "保存に失敗しました",
+    "save_success_message": "変更を保存しました。",
+    "save_success_title": "設定を保存しました"
   },
   "other_settings": {
     "branding": {
@@ -66,7 +91,7 @@
       "system_name": "システム名",
       "system_name_desc": "UI やメールに表示されるシステムの表示名です。",
       "theme": "テーマ",
-      "theme_desc": "UI テーマ名（default / berry / air / modern）。",
+      "theme_desc": "UI テーマ名（berry / air / modern）。",
       "title": "システムブランディング"
     },
     "content": {
@@ -90,6 +115,10 @@
       "title": "コンテンツ管理"
     },
     "loading": "その他の設定を読み込み中...",
+    "save_failed_message": "設定の保存に失敗しました。",
+    "save_failed_title": "保存に失敗しました",
+    "save_success_message": "設定を保存しました。",
+    "save_success_title": "保存しました",
     "updates": {
       "check_update": "更新を確認",
       "description": "更新を確認し、システムバージョンを管理します",
@@ -101,24 +130,105 @@
   "personal_settings": {
     "access_token": {
       "description": "アクセストークンと招待リンクを生成します。",
+      "generate_failed": "アクセストークンの生成に失敗しました。",
       "generate_token": "アクセストークンを生成",
       "get_invite_link": "招待リンクを取得",
+      "invite_failed": "招待リンクの取得に失敗しました。",
       "title": "アクセストークンと招待"
     },
+    "oauth_binding": {
+      "bind_failed": "連携フローの開始に失敗しました",
+      "bind_lark": "Lark を連携",
+      "bind_oidc": "OIDC を連携",
+      "binding": "連携中...",
+      "bound_lark": "Lark アカウント連携済み",
+      "bound_oidc": "OIDC アカウント連携済み",
+      "description": "サードパーティの ID プロバイダーをアカウントに連携してワンクリックでサインインできます。",
+      "lark_label": "Lark",
+      "not_bound": "未連携",
+      "oidc_label": "OIDC",
+      "title": "アカウント連携",
+      "unbind_failed": "アカウントの連携解除に失敗しました",
+      "unbind_lark": "Lark の連携を解除",
+      "unbind_oidc": "OIDC の連携を解除",
+      "unbind_success": "アカウントの連携を解除しました"
+    },
+    "passkey": {
+      "delete_button": "削除",
+      "delete_confirm": "このパスキーを削除してもよろしいですか？",
+      "description": "生体認証、セキュリティキー、またはデバイスを使用してパスワードなしでログインできます。",
+      "errors": {
+        "delete_failed": "パスキーの削除に失敗しました",
+        "load_failed": "パスキーの読み込みに失敗しました",
+        "not_supported": "このブラウザはパスキーに対応していません",
+        "register_failed": "パスキーの登録に失敗しました",
+        "rename_failed": "パスキーの名前変更に失敗しました",
+        "webauthn_unavailable": "WebAuthn は利用できません"
+      },
+      "list_title": "登録済みパスキー",
+      "name_label": "パスキー名",
+      "name_placeholder": "例: MacBook Touch ID",
+      "no_passkeys": "パスキーは登録されていません。",
+      "no_passkeys_desc": "パスキーを追加して、生体認証またはセキュリティキーによるパスワードなしログインを有効にしましょう。",
+      "not_supported_desc": "お使いのブラウザはパスキーに対応していません。Chrome、Safari、Edge などの最新ブラウザをお試しください。",
+      "processing": "処理中...",
+      "recommended": "おすすめ",
+      "register_button": "パスキーを追加",
+      "registered": "登録日",
+      "rename_button": "名前を変更",
+      "rename_placeholder": "新しい名前を入力",
+      "sign_count": "使用回数",
+      "title": "パスキー (WebAuthn)"
+    },
     "profile_info": {
+      "bind_email": "メールアドレスを連携",
+      "bind_success": "メールアドレスを更新しました",
+      "binding_email": "メールアドレスを連携中...",
       "description": "個人情報とアカウント設定を更新します。",
       "display_name": "表示名",
       "display_name_placeholder": "表示名を入力",
       "email": "メールアドレス",
+      "email_help": "メールアドレスを変更するには認証が必要です。新しいアドレスに認証コードを送り、下で確認してください。",
       "email_placeholder": "メールアドレスを入力",
+      "email_required": "有効なメールアドレスを入力してください",
+      "email_verification_code_placeholder": "メール認証コードを入力",
       "failed": "更新に失敗しました",
-      "password": "新しいパスワード（変更しない場合は空欄）",
-      "password_placeholder": "新しいパスワードを入力",
+      "load_failed": "プロフィール情報の読み込みに失敗しました",
+      "send_code": "認証コードを送信",
+      "send_code_success": "認証コードを送信しました。受信箱を確認してください。",
+      "sending_code": "コード送信中...",
       "success": "プロフィールを更新しました",
       "title": "プロフィール情報",
       "update_button": "プロフィールを更新",
       "updating": "更新中...",
-      "username": "ユーザー名"
+      "username": "ユーザー名",
+      "username_required": "ユーザー名は必須です"
+    },
+    "security": {
+      "description": "ログイン方法とアカウント保護を管理します。",
+      "password": {
+        "confirm_password": "パスワードの確認",
+        "confirm_password_placeholder": "新しいパスワードを再入力",
+        "description": "予備のログイン方法として、強力でユニークなパスワードを使用してください。",
+        "failed": "パスワードの更新に失敗しました",
+        "mismatch": "パスワードが一致しません",
+        "new_password": "新しいパスワード",
+        "new_password_placeholder": "新しいパスワードを入力",
+        "success": "パスワードを更新しました",
+        "title": "パスワード",
+        "update_button": "パスワードを更新",
+        "updating": "更新中..."
+      },
+      "status": {
+        "passkey_off": "パスキーなし",
+        "passkey_on": "パスキー有効",
+        "password_off": "パスワードなし",
+        "password_on": "パスワード設定済み",
+        "title": "セキュリティ概要",
+        "totp_off": "TOTP なし",
+        "totp_on": "TOTP 有効"
+      },
+      "title": "アカウントセキュリティ"
     },
     "totp": {
       "cancel": "キャンセル",
@@ -140,6 +250,8 @@
         "setup_failed": "TOTP の設定に失敗しました"
       },
       "processing": "処理中...",
+      "qr_alt": "TOTP QR コード",
+      "qr_caption": "二要素認証",
       "secret_key": "シークレットキー（手入力用）",
       "setup_desc": "以下の手順で TOTP を設定し、アカウントを保護します。",
       "setup_instructions_title": "設定手順",
@@ -165,18 +277,21 @@
     "title": "設定"
   },
   "system_settings": {
+    "clear": "クリア",
+    "clear_aria": "{{key}} をクリア",
     "description": "システム全体の設定とオプションを管理します。",
     "descriptions": {
       "About": "About ページのコンテンツ（Markdown/HTML 対応）。",
       "ApproximateTokenEnabled": "より高速な概算トークン計測を使ってパフォーマンスを向上させます（やや精度が低下）。",
-      "AutomaticDisableChannelEnabled": "失敗が継続するチャネルを自動的に無効化します。",
-      "AutomaticEnableChannelEnabled": "状態が回復したチャネルを自動で再有効化します。",
-      "ChannelDisableThreshold": "チャネルを自動停止する失敗率（%）。既定値は 5%。",
+      "AutomaticDisableChannelEnabled": "認証・クォータ・権限のエラーでヘルスチェックが失敗した場合、上流に接続できない場合、または下記の応答時間しきい値を超えた場合に、チャネルを自動的に無効化します。単発の上流 5xx では無効化されません。\n\nヘルスチェックは各チャネルの Testing Model（または最も安価なチャット形式モデル）でプローブします。SKIP に設定されたチャネル、およびチャット形式モデルを持たないチャネルはスキップされ、無効化されることはありません。",
+      "AutomaticEnableChannelEnabled": "無効化されたチャネルのヘルスチェックが再び成功したとき、自動的に有効化します。スキップされたチャネルはプローブされないため、自動的に再有効化されることはありません。",
+      "ChannelDisableThreshold": "チャネルのヘルスチェックにおける応答時間の上限（**秒**）。これを超えるチャネルは、プローブが成功していても無効化されます。既定は 5 秒、0 で遅延チェックを無効化します。失敗率ではありません。",
       "ChatLink": "UI に表示される外部チャット／サポートリンクです。",
       "DisplayInCurrencyEnabled": "利用量とクォータを通貨表記で表示します。",
       "DisplayTokenStatEnabled": "トークン統計をログ・ダッシュボードに表示します。",
       "EmailDomainRestrictionEnabled": "下記のドメインのみ登録を許可します。",
       "EmailDomainWhitelist": "許可されたメールドメイン（カンマ区切り。例: gmail.com, example.com）。",
+      "EmailProvider": "送信メールを送るバックエンド。自動（Auto）は API キーが設定されていれば Resend、なければ SMTP を使用します。SMTP または Resend を選ぶと固定できます。Railway など SMTP を遮断する PaaS では Resend を推奨します。",
       "EmailVerificationEnabled": "登録やパスワードリセットなどでメール認証を必須にします。",
       "Footer": "サイト全体で表示されるフッターのテキスト／HTML。",
       "GitHubClientId": "GitHub OAuth のクライアント ID（ログインに使用）。",
@@ -198,7 +313,7 @@
       "OidcTokenEndpoint": "OIDC トークンエンドポイントの URL。",
       "OidcUserinfoEndpoint": "OIDC userinfo エンドポイントの URL。",
       "OidcWellKnown": "OIDC well-known URL（例: https://issuer/.well-known/openid-configuration）。",
-      "PasswordLoginEnabled": "メール＋パスワードでのログインを許可します。無効化すると OAuth 等が必須になります。",
+      "PasswordLoginEnabled": "root 以外のユーザーのパスワードログインを許可します。無効にすると、それらのアカウントには別のログイン方法が必要です。root のパスワードによる復旧は引き続き可能で、設定済みの TOTP 認証も必要です。",
       "PasswordRegisterEnabled": "メール＋パスワードでの新規登録を許可します。",
       "PreConsumedQuota": "リクエスト開始時に確保するクォータ。未使用分は課金後に返還されます。",
       "QuotaForInvitee": "招待されたユーザーに付与されるクォータ報酬です。",
@@ -207,18 +322,20 @@
       "QuotaPerUnit": "通貨表示用の換算レート。値が大きいほど 1 ドルあたりのクォータが増えます。",
       "QuotaRemindThreshold": "残りクォータがこの値を下回ると通知します。",
       "RegisterEnabled": "ユーザー登録のマスタースイッチです。オフにすると新規登録が停止します。",
+      "ResendAPIKey": "Resend API キー（re_ で始まる）。メールプロバイダーが Resend、または自動（Auto）でキーが設定されている場合に使用します。安全に保管され、表示されません。保存済みのキーを削除するには「クリア」を使用します。",
       "RetryTimes": "上流への再試行回数を自動制御します。",
-      "SMTPAccount": "SMTP 認証に使用するユーザー名／メールアドレス。",
-      "SMTPFrom": "送信メールに使用する送信元アドレス。",
-      "SMTPPort": "SMTP サーバーのポート（例: STARTTLS=587, SMTPS=465）。",
-      "SMTPServer": "メール送信に使用する SMTP サーバーのホスト名。",
-      "SMTPToken": "SMTP 認証用パスワード／アプリトークン（安全に保存）。",
+      "SMTPAccount": "SMTP 認証に使用するユーザー名／メールアドレス。メールプロバイダーが SMTP の場合にのみ使用されます。",
+      "SMTPFrom": "送信メールに使用する送信元アドレス。Resend の場合、ドメインは Resend 側で事前検証が必要です。",
+      "SMTPPort": "SMTP サーバーのポート（例: STARTTLS=587, SMTPS=465）。メールプロバイダーが SMTP の場合にのみ使用。",
+      "SMTPServer": "メール送信に使用する SMTP サーバーのホスト名。メールプロバイダーが SMTP の場合にのみ使用。",
+      "SMTPToken": "SMTP 認証用パスワード／アプリトークン。メールプロバイダーが SMTP の場合にのみ使用。安全に保存。",
       "ServerAddress": "このサーバーの公開ベース URL（リンクやコールバックで使用）。",
       "SystemName": "UI やメールに表示されるシステム名。",
-      "Theme": "UI テーマ（default / berry / air / modern）。",
+      "Theme": "UI テーマ（berry / air / modern）。",
       "TopUpLink": "ユーザーがクォータを購入・チャージするための外部リンク。",
       "TurnstileCheckEnabled": "重要操作（登録／リセット）で Cloudflare Turnstile を使用します。",
       "TurnstileSecretKey": "サーバー側で使用する Turnstile シークレットキー（厳重に管理してください）。",
+      "BrowserSentryConfig": "ブラウザーのエラー報告用公開設定です。dsn と environment（production、staging、development のいずれか）のみを含む JSON を指定してください。有効な設定はページの再読み込み後に自動的に適用されます。無効にするには空欄にしてください。認証トークンやその他の秘密情報は絶対に入力しないでください。",
       "TurnstileSiteKey": "フロントエンドで使用する Turnstile サイトキー。",
       "WeChatAccountQRCodeImageURL": "ユーザーへ表示する WeChat アカウント QR コード画像の URL。",
       "WeChatAuthEnabled": "WeChat ログインを有効化します。サーバー設定が必要です。",
@@ -226,6 +343,22 @@
       "WeChatServerToken": "WeChat 連携の検証トークン（安全に保管）。"
     },
     "disabled": "無効",
+    "email_provider": {
+      "auto": "自動（キーがあれば Resend、なければ SMTP）",
+      "resend": "Resend (HTTP API)",
+      "smtp": "SMTP"
+    },
+    "email_whitelist": {
+      "add": "追加",
+      "duplicate_domain": "ドメイン \"{{domain}}\" は既に存在します。",
+      "duplicate_title": "重複ドメイン",
+      "empty": "ドメインがまだ追加されていません。",
+      "input_aria": "新しいメールドメイン",
+      "invalid_domain": "\"{{domain}}\" は有効なドメインではありません。",
+      "invalid_title": "無効なドメイン",
+      "placeholder": "例: example.com",
+      "remove_aria": "{{domain}} を削除"
+    },
     "enabled": "有効",
     "groups": {
       "authentication": {
@@ -241,8 +374,8 @@
         "title": "チャネルと信頼性"
       },
       "email": {
-        "description": "送信メール設定を構成します。",
-        "title": "メール（SMTP）"
+        "description": "送信メール設定を構成します。SMTP と Resend HTTP API を切り替えできます。",
+        "title": "メール"
       },
       "links": {
         "description": "エンドユーザーに公開する外部リンクを制御します。",
@@ -273,8 +406,17 @@
     "loading": "オプションを読み込み中...",
     "no_description": "この設定の説明はまだありません。",
     "no_options": "利用可能なオプションがないか、権限が不足しています。",
+    "oidc_discovery": {
+      "button": "エンドポイントを取得",
+      "failed_title": "OIDC ディスカバリ失敗",
+      "invalid_url": "OidcWellKnown は有効な http(s) URL である必要があります。",
+      "missing_endpoints": "ディスカバリドキュメントに不足: {{endpoints}}",
+      "success_message": "認可・トークン・ユーザー情報エンドポイントを保存しました。",
+      "success_title": "OIDC エンドポイントを更新しました"
+    },
     "option_value_aria": "{{key}} の値",
     "refresh": "更新",
+    "invalid_json": "JSON \u306e\u5f62\u5f0f\u304c\u7121\u52b9\u3067\u3059\u3002\u5f15\u7528\u7b26\u3001\u30ab\u30f3\u30de\u3001\u62ec\u5f27\u3092\u78ba\u8a8d\u3057\u3066\u304b\u3089\u4fdd\u5b58\u3057\u3066\u304f\u3060\u3055\u3044\u3002",
     "save": "保存",
     "save_failed": "保存に失敗しました",
     "saved_message": "{{key}} を更新しました。",

@@ -12,10 +12,12 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { NavigationDrawer } from '@/components/ui/mobile-drawer';
 import { useResponsive } from '@/hooks/useResponsive';
+import { useSystemStatus } from '@/hooks/useSystemStatus';
 import { api } from '@/lib/api';
 import { useAuthStore } from '@/lib/stores/auth';
 import {
   BarChart3,
+  ChevronDown,
   CreditCard,
   DollarSign,
   FileText,
@@ -27,6 +29,7 @@ import {
   MessageSquare,
   Server,
   Settings,
+  User,
   Users,
   Wrench,
   Zap,
@@ -61,27 +64,38 @@ export function Header() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isLogoutDialogOpen, setLogoutDialogOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const { isMobile, isTablet } = useResponsive();
+  const { isMobile } = useResponsive();
+  const { systemStatus } = useSystemStatus();
 
-  const isAdmin = user?.role >= 10;
-  const chatLink = localStorage.getItem('chat_link');
+  const isAdmin = (user?.role ?? 0) >= 10;
 
-  const navigationItems = [
-    { name: t('common.dashboard'), to: '/dashboard', show: true },
-    { name: t('common.tokens'), to: '/tokens', show: true },
-    { name: t('common.logs'), to: '/logs', show: true },
-    { name: t('common.users'), to: '/users', show: isAdmin },
-    { name: t('common.channels'), to: '/channels', show: isAdmin },
-    { name: t('common.mcps'), to: '/mcps', show: isAdmin },
-    { name: t('common.redemptions'), to: '/redemptions', show: isAdmin },
-    { name: t('common.topup'), to: '/topup', show: true },
-    { name: t('common.models'), to: '/models', show: true },
-    { name: t('common.tools'), to: '/tools', show: isAdmin },
-    { name: t('common.status'), to: '/status', show: true },
-    { name: t('common.playground'), to: '/chat', show: true },
-    { name: t('common.about'), to: '/about', show: true },
-    { name: t('common.settings'), to: '/settings', show: isAdmin },
-  ]
+  // Navigation items visible to logged-in users
+  const authenticatedNavItems = user
+    ? [
+        { name: t('common.dashboard'), to: '/dashboard', show: true },
+        { name: t('common.tokens'), to: '/tokens', show: true },
+        { name: t('common.logs'), to: '/logs', show: true },
+        { name: t('common.users'), to: '/users', show: isAdmin },
+        { name: t('common.channels'), to: '/channels', show: isAdmin },
+        { name: t('common.mcps'), to: '/mcps', show: isAdmin },
+        { name: t('common.redemptions'), to: '/redemptions', show: isAdmin },
+        { name: t('common.topup'), to: '/topup', show: true },
+        { name: t('common.models'), to: '/models', show: true },
+        { name: t('common.tools'), to: '/tools', show: true },
+        { name: t('common.status'), to: '/status', show: true },
+        { name: t('common.playground'), to: '/chat', show: true },
+        { name: t('common.about'), to: '/about', show: true },
+        { name: t('common.settings'), to: '/settings', show: isAdmin },
+      ]
+    : [
+        // Public navigation for anonymous users
+        { name: t('common.models'), to: '/models', show: true },
+        { name: t('common.tools'), to: '/tools', show: true },
+        { name: t('common.status'), to: '/status', show: true },
+        { name: t('common.about'), to: '/about', show: true },
+      ];
+
+  const navigationItems = authenticatedNavItems
     .filter((item) => item.show)
     .map((item) => ({
       ...item,
@@ -90,13 +104,11 @@ export function Header() {
       isActive: location.pathname === item.to,
     }));
 
-  const isActivePage = (path: string) => location.pathname === path;
-
   const performLogout = async () => {
     setIsLoggingOut(true);
     try {
       // Unified API call - complete URL with /api prefix
-      await api.get('/api/user/logout');
+      await api.post('/api/user/logout');
     } catch (error) {
       console.error('Logout failed:', error);
     } finally {
@@ -116,12 +128,12 @@ export function Header() {
             {/* Logo and Brand */}
             <div className="flex items-center flex-shrink-0">
               <Link to="/" className="text-xl font-bold hover:text-primary transition-colors truncate max-w-[55vw] sm:max-w-none mr-4">
-                {localStorage.getItem('system_name') || 'OneAPI'}
+                {systemStatus.system_name || 'OneAPI'}
               </Link>
             </div>
 
             {/* Navigation - Collapses items dynamically */}
-            {user && !isMobile && <HeaderNav items={navigationItems} />}
+            {!isMobile && <HeaderNav items={navigationItems} />}
 
             {/* Actions and User Menu */}
             <div className="flex items-center space-x-2 flex-shrink-0">
@@ -130,24 +142,37 @@ export function Header() {
 
               {user ? (
                 <>
-                  {/* User Welcome - Hide on mobile */}
-                  <span className="hidden md:inline text-sm text-muted-foreground truncate max-w-32">{user.username}</span>
-
-                  {/* Desktop hamburger menu for account actions */}
+                  {/* Desktop: username + chevron is the dropdown trigger for account actions */}
                   {!isMobile && (
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon" className="inline-flex touch-target" aria-label="Open account menu">
-                          <Menu className="h-5 w-5" />
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="inline-flex items-center gap-1.5 touch-target max-w-48 px-2"
+                          aria-label={t('header.account_menu_for', {
+                            name: user.display_name || user.username,
+                          })}
+                        >
+                          <span className="text-sm font-medium truncate">{user.display_name || user.username}</span>
+                          <ChevronDown className="h-4 w-4 text-muted-foreground flex-shrink-0" aria-hidden="true" />
                         </Button>
                       </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="w-56">
-                        <DropdownMenuLabel className="flex flex-col">
-                          <span className="text-xs text-muted-foreground">{t('header.signed_in_as')}</span>
-                          <span className="font-medium truncate">{user.username}</span>
+                      <DropdownMenuContent align="end" className="w-60">
+                        <DropdownMenuLabel className="flex flex-col gap-0.5 py-2 font-normal">
+                          <span className="text-sm font-medium truncate">{user.display_name || user.username}</span>
+                          <span className="text-xs text-muted-foreground truncate">{user.email || `@${user.username}`}</span>
                         </DropdownMenuLabel>
                         <DropdownMenuSeparator />
-                        <DropdownMenuItem onSelect={() => setLogoutDialogOpen(true)} className="flex items-center gap-2">
+                        <DropdownMenuItem onSelect={() => navigate('/settings')} className="flex items-center gap-2 cursor-pointer">
+                          <User className="h-4 w-4" />
+                          {t('header.profile')}
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          onSelect={() => setLogoutDialogOpen(true)}
+                          className="flex items-center gap-2 cursor-pointer text-destructive focus:text-destructive focus:bg-destructive/10"
+                        >
                           <LogOut className="h-4 w-4" />
                           {t('common.logout')}
                         </DropdownMenuItem>
@@ -162,7 +187,7 @@ export function Header() {
                       size="sm"
                       onClick={() => setMobileMenuOpen(true)}
                       className="touch-target"
-                      aria-label="Open navigation menu"
+                      aria-label={t('header.open_navigation_menu')}
                     >
                       <Menu className="h-5 w-5" />
                     </Button>
@@ -170,15 +195,28 @@ export function Header() {
                 </>
               ) : (
                 <div className="flex items-center space-x-2">
-                  <Link
-                    to="/register"
-                    className={`font-medium text-muted-foreground hover:text-primary transition-colors ${isMobile ? 'text-sm' : 'text-sm'}`}
-                  >
-                    {t('common.register')}
-                  </Link>
-                  <Button asChild size="sm" className="touch-target">
-                    <Link to="/login">{t('common.login')}</Link>
-                  </Button>
+                  {isMobile ? (
+                    // On mobile, route Register/Login through the drawer footer to keep the
+                    // header narrow enough for 320px viewports — see drawer footer below.
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setMobileMenuOpen(true)}
+                      className="touch-target"
+                      aria-label={t('header.open_navigation_menu')}
+                    >
+                      <Menu className="h-5 w-5" />
+                    </Button>
+                  ) : (
+                    <>
+                      <Link to="/register" className="font-medium text-sm text-muted-foreground hover:text-primary transition-colors">
+                        {t('common.register')}
+                      </Link>
+                      <Button asChild size="sm" className="touch-target">
+                        <Link to="/login">{t('common.login')}</Link>
+                      </Button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -186,27 +224,49 @@ export function Header() {
         </div>
 
         {/* Mobile Navigation Drawer */}
-        {user && (
-          <NavigationDrawer
-            isOpen={mobileMenuOpen}
-            onClose={() => setMobileMenuOpen(false)}
-            navigationItems={navigationItems}
-            title={t('header.navigation')}
-            footer={
-              <Button
-                variant="outline"
-                className="w-full touch-target gap-2"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setLogoutDialogOpen(true);
-                }}
-              >
-                <LogOut className="h-4 w-4" />
-                {t('common.logout')}
-              </Button>
-            }
-          />
-        )}
+        <NavigationDrawer
+          isOpen={mobileMenuOpen}
+          onClose={() => setMobileMenuOpen(false)}
+          navigationItems={navigationItems}
+          title={t('header.navigation')}
+          footer={
+            user ? (
+              <div className="flex flex-col gap-2">
+                <Button
+                  variant="outline"
+                  className="w-full touch-target gap-2"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    navigate('/settings');
+                  }}
+                >
+                  <User className="h-4 w-4" />
+                  {t('header.profile')}
+                </Button>
+                <Button
+                  variant="outline"
+                  className="w-full touch-target gap-2"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setLogoutDialogOpen(true);
+                  }}
+                >
+                  <LogOut className="h-4 w-4" />
+                  {t('common.logout')}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                <Button asChild className="w-full touch-target" onClick={() => setMobileMenuOpen(false)}>
+                  <Link to="/login">{t('common.login')}</Link>
+                </Button>
+                <Button asChild variant="outline" className="w-full touch-target" onClick={() => setMobileMenuOpen(false)}>
+                  <Link to="/register">{t('common.register')}</Link>
+                </Button>
+              </div>
+            )
+          }
+        />
       </header>
 
       <Dialog open={isLogoutDialogOpen} onOpenChange={setLogoutDialogOpen}>

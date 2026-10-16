@@ -1,22 +1,22 @@
 package tooling
 
 import (
+	"context"
 	"math"
 	"strings"
 
-	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing/ratio"
-	"github.com/songquanpeng/one-api/relay/channeltype"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/billing/ratio"
+	"github.com/Laisky/one-api/relay/channeltype"
+	metalib "github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
 )
 
 // ValidateChatBuiltinTools ensures the chat request only references built-in tools allowed for the channel/model.
@@ -31,7 +31,7 @@ func ValidateChatBuiltinTools(c *gin.Context, request *relaymodel.GeneralOpenAIR
 	}
 
 	modelName := resolveModelName(meta, request.Model)
-	return ValidateRequestedBuiltins(modelName, meta, channel, provider, requested)
+	return validateRequestedBuiltinsWithContext(gmw.Ctx(c), modelName, meta, channel, provider, requested)
 }
 
 // PruneDisallowedResponseBuiltins removes built-in tools from the Response API request when the
@@ -105,7 +105,7 @@ func ApplyBuiltinToolCharges(c *gin.Context, usage **relaymodel.Usage, meta *met
 	}
 
 	modelName := resolveModelName(meta, meta.ActualModelName)
-	policy := buildToolPolicy(channel, provider, modelName)
+	policy := buildToolPolicyWithContext(gmw.Ctx(c), channel, provider, modelName)
 
 	ensureUsage := func() *relaymodel.Usage {
 		if usage == nil {
@@ -170,7 +170,7 @@ func collectInvocationCounts(c *gin.Context) map[string]int {
 	}
 
 	if raw, ok := c.Get(ctxkey.WebSearchCallCount); ok {
-		counts["web_search"] += toInt(raw)
+		counts[canonicalBuiltinInvocationName("web_search")] += toInt(raw)
 	}
 
 	// Remove zero or negative entries to keep downstream handling simple.
@@ -183,24 +183,53 @@ func collectInvocationCounts(c *gin.Context) map[string]int {
 	return counts
 }
 
+// canonicalBuiltinInvocationName normalizes invocation counter keys so aliases
+// map to a single billing key while preserving unknown provider-specific names.
+func canonicalBuiltinInvocationName(toolName string) string {
+	trimmed := strings.TrimSpace(toolName)
+	if trimmed == "" {
+		return ""
+	}
+	if builtin := NormalizeBuiltinType(trimmed); builtin != "" {
+		return builtin
+	}
+	return strings.ToLower(trimmed)
+}
+
 // mergeToolCounts merges arbitrary typed maps containing tool invocation counters into the accumulator map.
 func mergeToolCounts(dst map[string]int, src any) {
 	switch typed := src.(type) {
 	case map[string]int:
 		for name, count := range typed {
-			dst[strings.ToLower(name)] += count
+			canonical := canonicalBuiltinInvocationName(name)
+			if canonical == "" {
+				continue
+			}
+			dst[canonical] += count
 		}
 	case map[string]int64:
 		for name, count := range typed {
-			dst[strings.ToLower(name)] += int(count)
+			canonical := canonicalBuiltinInvocationName(name)
+			if canonical == "" {
+				continue
+			}
+			dst[canonical] += int(count)
 		}
 	case map[string]float64:
 		for name, count := range typed {
-			dst[strings.ToLower(name)] += int(count)
+			canonical := canonicalBuiltinInvocationName(name)
+			if canonical == "" {
+				continue
+			}
+			dst[canonical] += int(count)
 		}
 	case map[string]any:
 		for name, value := range typed {
-			dst[strings.ToLower(name)] += toInt(value)
+			canonical := canonicalBuiltinInvocationName(name)
+			if canonical == "" {
+				continue
+			}
+			dst[canonical] += toInt(value)
 		}
 	}
 }
@@ -255,15 +284,31 @@ func CollectResponseBuiltins(request *openai.ResponseAPIRequest) map[string]stru
 }
 
 // NormalizeBuiltinType normalizes known built-in tool identifiers (case-insensitive). Unknown tools return "".
+// Anthropic's dated server-tool types (web_search_20250305, web_fetch_20250910,
+// code_execution_20250825) map to their canonical capability. Tool Search
+// (tool_search_tool_regex/bm25) maps to the distinct, unmetered "tool_search"
+// capability rather than to paid web search.
 func NormalizeBuiltinType(toolType string) string {
-	switch strings.ToLower(strings.TrimSpace(toolType)) {
+	normalized := strings.ToLower(strings.TrimSpace(toolType))
+	switch normalized {
 	case "web_search":
-		return "web_search"
+		return BuiltinWebSearch
 	case "web_search_preview":
-		return "web_search"
-	default:
-		return ""
+		return BuiltinWebSearch
+	case "web-search":
+		return BuiltinWebSearch
+	case "tool_search_tool_regex", "tool_search_tool_bm25":
+		return BuiltinToolSearch
 	}
+
+	if strings.HasPrefix(normalized, "tool_search_tool_regex_") || strings.HasPrefix(normalized, "tool_search_tool_bm25_") {
+		return BuiltinToolSearch
+	}
+	if match := anthropicDatedServerTool.FindStringSubmatch(normalized); len(match) == 2 {
+		return match[1]
+	}
+
+	return ""
 }
 
 // ValidateResponseBuiltinTools verifies built-in tool usage on Response API requests prior to fallback conversions.
@@ -298,31 +343,20 @@ func ValidateResponseBuiltinToolsWithExclusions(request *openai.ResponseAPIReque
 
 // ValidateRequestedBuiltins verifies the requested built-in tools against channel/provider policy.
 func ValidateRequestedBuiltins(modelName string, meta *metalib.Meta, channel *model.Channel, provider adaptor.Adaptor, requested map[string]struct{}) error {
+	return validateRequestedBuiltinsWithContext(context.Background(), modelName, meta, channel, provider, requested)
+}
+
+// validateRequestedBuiltinsWithContext validates built-in tools using the
+// request logger carried by ctx. Parameters: ctx carries correlation, modelName
+// and meta identify the effective model, channel/provider supply policy, and
+// requested contains canonical tool names. Returns: a policy error or nil.
+func validateRequestedBuiltinsWithContext(ctx context.Context, modelName string, meta *metalib.Meta, channel *model.Channel, provider adaptor.Adaptor, requested map[string]struct{}) error {
 	if len(requested) == 0 {
 		return nil
 	}
 
-	effectiveModel := resolveModelName(meta, modelName)
-	effectiveProvider := provider
-	if channel != nil {
-		switch channel.Type {
-		case channeltype.Azure:
-			effectiveProvider = nil
-		}
-	} else if meta != nil {
-		switch meta.ChannelType {
-		case channeltype.Azure:
-			effectiveProvider = nil
-		}
-	}
-	policy := buildToolPolicy(channel, effectiveProvider, effectiveModel)
-	for toolName := range requested {
-		if !policy.isAllowed(toolName) {
-			return errors.Errorf("tool %s is not allowed on this channel (model=%s); update the tooling whitelist or pricing", toolName, effectiveModel)
-		}
-	}
-
-	return nil
+	_, err := BuiltinToolQuotes(ctx, modelName, meta, channel, provider, requested)
+	return err
 }
 
 // IsBuiltinToolAllowed reports whether a single built-in tool is allowed by policy.
@@ -345,7 +379,7 @@ func IsBuiltinToolAllowed(modelName string, meta *metalib.Meta, channel *model.C
 			effectiveProvider = nil
 		}
 	}
-	policy := buildToolPolicy(channel, effectiveProvider, effectiveModel)
+	policy := buildToolPolicyWithContext(context.Background(), channel, effectiveProvider, effectiveModel)
 	return policy.isAllowed(canonical)
 }
 
@@ -402,7 +436,15 @@ func (p toolPolicy) isAllowed(tool string) bool {
 }
 
 // buildToolPolicy merges channel overrides with provider defaults to construct the effective policy.
-func buildToolPolicy(channel *model.Channel, provider adaptor.Adaptor, _ string) toolPolicy {
+func buildToolPolicy(channel *model.Channel, provider adaptor.Adaptor, modelName string) toolPolicy {
+	return buildToolPolicyWithContext(context.Background(), channel, provider, modelName)
+}
+
+// buildToolPolicyWithContext merges channel overrides with provider defaults and
+// keeps request correlation in the channel configuration logger. Parameters: ctx
+// carries correlation, channel/provider provide policy sources, and modelName is
+// the effective model. Returns: the effective tool policy.
+func buildToolPolicyWithContext(ctx context.Context, channel *model.Channel, provider adaptor.Adaptor, modelName string) toolPolicy {
 	policy := toolPolicy{
 		allowed:         make(map[string]struct{}),
 		pricing:         make(map[string]int64),
@@ -449,7 +491,13 @@ func buildToolPolicy(channel *model.Channel, provider adaptor.Adaptor, _ string)
 
 	var providerTooling *adaptor.ChannelToolConfig
 	if provider != nil {
-		if defaults, ok := provider.(adaptor.ToolingDefaultsProvider); ok {
+		// Prefer per-model tooling defaults when the adaptor exposes them (e.g. Gemini
+		// bills grounded web search at $14/1K for 3.x vs $35/1K for 2.5 and earlier);
+		// fall back to the channel-wide defaults otherwise.
+		if perModel, ok := provider.(adaptor.ToolingDefaultsForModelProvider); ok {
+			cfg := perModel.DefaultToolingConfigForModel(modelName)
+			providerTooling = &cfg
+		} else if defaults, ok := provider.(adaptor.ToolingDefaultsProvider); ok {
 			cfg := defaults.DefaultToolingConfig()
 			providerTooling = &cfg
 		}
@@ -461,10 +509,19 @@ func buildToolPolicy(channel *model.Channel, provider adaptor.Adaptor, _ string)
 		}
 		applyProviderPricing(providerTooling.Pricing)
 	}
+	// Documented zero-cost capabilities are admitted at a zero tariff on every
+	// provider; channel pricing below may still override, and a channel whitelist
+	// may still exclude them.
+	for _, name := range zeroCostBuiltins {
+		if _, ok := policy.pricing[name]; !ok {
+			policy.pricing[name] = 0
+			policy.providerPricing[name] = struct{}{}
+		}
+	}
 
 	var channelTooling *model.ChannelToolingConfig
 	if channel != nil {
-		channelTooling = channel.GetToolingConfig()
+		channelTooling = channel.GetToolingConfigWithContext(ctx)
 	}
 
 	if channelTooling != nil {

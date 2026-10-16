@@ -10,13 +10,13 @@ import (
 	"github.com/Laisky/errors/v2"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/meta"
-	"github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/meta"
+	"github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/relaymode"
 )
 
 type Adaptor struct {
@@ -39,8 +39,17 @@ func (a *Adaptor) GetRequestURL(meta *meta.Meta) (string, error) {
 	switch meta.Mode {
 	case relaymode.ImagesGenerations:
 		return fmt.Sprintf("%s/api/paas/v4/images/generations", meta.BaseURL), nil
+	case relaymode.Videos:
+		return videoRequestURL(meta)
+	case relaymode.VoiceClone:
+		return fmt.Sprintf("%s/api/paas/v4/voice/clone", meta.BaseURL), nil
 	case relaymode.Embeddings:
 		return fmt.Sprintf("%s/api/paas/v4/embeddings", meta.BaseURL), nil
+	case relaymode.OCR:
+		return fmt.Sprintf("%s/api/paas/v4/layout_parsing", meta.BaseURL), nil
+	}
+	if isOCRModel(meta.ActualModelName) {
+		return fmt.Sprintf("%s/api/paas/v4/layout_parsing", meta.BaseURL), nil
 	}
 	a.SetVersionByModeName(meta.ActualModelName)
 	if a.APIVersion == "v4" {
@@ -67,8 +76,15 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 	switch relayMode {
 	case relaymode.Embeddings:
 		baiduEmbeddingRequest, err := ConvertEmbeddingRequest(*request)
-		return baiduEmbeddingRequest, err
+		if err != nil {
+			return nil, errors.Wrap(err, "convert zhipu embedding request")
+		}
+		return baiduEmbeddingRequest, nil
 	default:
+		if isOCRModel(request.Model) {
+			return ConvertOCRRequest(*request)
+		}
+
 		// TopP [0.0, 1.0]
 		request.TopP = helper.Float64PtrMax(request.TopP, 1)
 		request.TopP = helper.Float64PtrMin(request.TopP, 0)
@@ -241,6 +257,12 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, meta *meta.Meta, requestBody io.Reader) (*http.Response, error) {
+	if meta.Mode == relaymode.Videos && c.Request.Method != http.MethodPost && c.Request.Method != http.MethodGet {
+		return nil, errors.New("unsupported video method")
+	}
+	if meta.Mode == relaymode.Videos && c.Request.Method == http.MethodGet && (c.Request.URL.Path == "/v1/videos" || c.Request.URL.Path == "/v1/videos/generations") {
+		return nil, errors.New("video polling requires a task ID")
+	}
 	return adaptor.DoRequestHelper(a, c, meta, requestBody)
 }
 
@@ -260,6 +282,13 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Met
 		return
 	case relaymode.ImagesGenerations:
 		err, usage = openai.ImageHandler(c, resp)
+		return
+	case relaymode.Videos:
+		err, usage = VideoHandler(c, resp)
+		return
+	}
+	if isOCRModel(meta.ActualModelName) {
+		err, usage = OCRHandler(c, resp, meta.ActualModelName)
 		return
 	}
 	if a.APIVersion == "v4" {
@@ -324,4 +353,30 @@ func (a *Adaptor) GetCompletionRatio(modelName string) float64 {
 // DefaultToolingConfig returns Zhipu tooling defaults (search tool tiers and rates).
 func (a *Adaptor) DefaultToolingConfig() adaptor.ChannelToolConfig {
 	return ZhipuToolingDefaults
+}
+
+// ConvertOCRRequest converts the user-facing OCR request to the Zhipu-native format.
+func (a *Adaptor) ConvertOCRRequest(_ *gin.Context, request *model.OCRRequest) (any, error) {
+	if request == nil {
+		return nil, errors.New("OCR request is nil")
+	}
+	return &OCRRequest{
+		Model:                   request.Model,
+		File:                    request.File,
+		RequestID:               request.RequestID,
+		UserID:                  request.UserID,
+		ReturnCropImages:        request.ReturnCropImages,
+		NeedLayoutVisualization: request.NeedLayoutVisualization,
+		StartPageID:             request.StartPageID,
+		EndPageID:               request.EndPageID,
+	}, nil
+}
+
+// DoOCRResponse forwards the upstream layout_parsing response to the client and
+// returns its typed billing receipt. The receipt is returned even when client
+// delivery fails, because the provider has already accepted the paid work.
+// Parameters: c is the client request, resp is the upstream response, and meta is unused.
+// Returns: the receipt evidence and an API error when reading or delivery failed.
+func (a *Adaptor) DoOCRResponse(c *gin.Context, resp *http.Response, _ *meta.Meta) (*model.OCRReceipt, *model.ErrorWithStatusCode) {
+	return forwardOCRResponse(c, resp)
 }

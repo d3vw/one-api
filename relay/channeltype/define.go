@@ -55,5 +55,13 @@ const (
 	GeminiOpenAICompatible
 	ClaudeCompatible
 	Copilot
+	Fireworks
+	NVIDIA
+	Cerebras
+	DeepInfra
+	Zai
+	Jina
+	TypeSafe
+	MuAPI
 	Dummy
 )

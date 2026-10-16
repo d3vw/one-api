@@ -5,16 +5,19 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { ListActionButton } from '@/components/ui/list-action-button';
+import { NameWithId } from '@/components/shared/NameWithId';
+import { useNotifications } from '@/components/ui/notifications';
 import { ResponsiveActionGroup } from '@/components/ui/responsive-action-group';
 import { ResponsivePageContainer } from '@/components/ui/responsive-container';
 import { SearchableDropdown } from '@/components/ui/searchable-dropdown';
 import { TimestampDisplay } from '@/components/ui/timestamp';
 import { STORAGE_KEYS, usePageSize } from '@/hooks/usePersistentState';
+import { useTableSort } from '@/hooks/useTableSort';
 import { useResponsive } from '@/hooks/useResponsive';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { zodResolver } from '@hookform/resolvers/zod';
-import type { ColumnDef } from '@tanstack/react-table';
+import { zodResolver } from '@/lib/zod-resolver';
+import type { ModernColumnDef as ColumnDef } from '@/lib/table';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
@@ -22,7 +25,8 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import * as z from 'zod';
 
 interface RedemptionRow {
-  id: number;
+  id?: number;
+  uuid?: string;
   name: string;
   key: string;
   status: number;
@@ -30,10 +34,17 @@ interface RedemptionRow {
   quota: number;
 }
 
+const redemptionRef = (redemption: Pick<RedemptionRow, 'id' | 'uuid'>): string | number => redemption.uuid || redemption.id || '';
+
+const redemptionRefPayload = (ref: string | number): { id: number } | { uuid: string } => {
+  return typeof ref === 'string' ? { uuid: ref } : { id: ref };
+};
+
 export function RedemptionsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { isMobile } = useResponsive();
+  const { notify } = useNotifications();
   const { t } = useTranslation();
   const tr = useCallback(
     (key: string, defaultValue: string, options?: Record<string, unknown>) => t(`redemptions.${key}`, { defaultValue, ...options }),
@@ -43,9 +54,9 @@ export function RedemptionsPage() {
   const renderStatus = useCallback(
     (status: number) => {
       const map: Record<number, { text: string; cls: string }> = {
-        1: { text: tr('status.unused', 'Unused'), cls: 'text-green-600' },
-        2: { text: tr('status.disabled', 'Disabled'), cls: 'text-red-600' },
-        3: { text: tr('status.used', 'Used'), cls: 'text-gray-600' },
+        1: { text: tr('status.unused', 'Unused'), cls: 'text-success' },
+        2: { text: tr('status.disabled', 'Disabled'), cls: 'text-destructive' },
+        3: { text: tr('status.used', 'Used'), cls: 'text-muted-foreground' },
       };
       const v = map[status] || {
         text: tr('status.unknown', 'Unknown'),
@@ -62,8 +73,9 @@ export function RedemptionsPage() {
   const [pageSize, setPageSize] = usePageSize(STORAGE_KEYS.PAGE_SIZE);
   const [total, setTotal] = useState(0);
   const [searchKeyword, setSearchKeyword] = useState('');
-  const [sortBy, setSortBy] = useState('');
-  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
+  const [appliedKeyword, setAppliedKeyword] = useState('');
+  const loadSequence = useRef(0);
+  const { sortBy, sortOrder, setSortBy, setSortOrder } = useTableSort('redemptions');
   const [open, setOpen] = useState(false);
   const [generatedKeys, setGeneratedKeys] = useState<string[] | null>(null);
   const mounted = useRef(false);
@@ -74,33 +86,43 @@ export function RedemptionsPage() {
       .min(1, tr('edit.validation.name_required', 'Name is required'))
       .max(20, tr('edit.validation.name_max', 'Max 20 chars')),
     count: z.coerce
-      .number()
+      .number<string | number>()
       .int()
       .min(1, tr('edit.validation.count_min', 'Count must be positive'))
       .max(100, tr('edit.validation.count_max', 'Count cannot exceed 100')),
-    quota: z.coerce.number().int().min(0, tr('edit.validation.quota_min', 'Quota cannot be negative')),
+    quota: z.coerce.number<string | number>().int().min(0, tr('edit.validation.quota_min', 'Quota cannot be negative')),
   });
-  type CreateForm = z.infer<typeof schema>;
-  const form = useForm<CreateForm>({
+  type CreateFormInput = z.input<typeof schema>;
+  type CreateForm = z.output<typeof schema>;
+  const form = useForm<CreateFormInput, unknown, CreateForm>({
     resolver: zodResolver(schema),
     defaultValues: { name: '', count: 1, quota: 0 },
   });
 
-  const load = async (p = 0, size = pageSize) => {
+  const load = async (p = 0, size = pageSize, keyword = appliedKeyword) => {
+    const sequence = ++loadSequence.current;
     setLoading(true);
     try {
-      // Unified API call - complete URL with /api prefix
-      let url = `/api/redemption/?p=${p}&size=${size}`;
+      let url = keyword
+        ? `/api/redemption/search?keyword=${encodeURIComponent(keyword)}&p=${p}&size=${size}`
+        : `/api/redemption/?p=${p}&size=${size}`;
       if (sortBy) url += `&sort=${sortBy}&order=${sortOrder}`;
       const res = await api.get(url);
-      const { success, data, total } = res.data;
-      if (success) {
-        setData(data);
-        setTotal(total);
-        setPageIndex(p);
-      }
+      if (sequence !== loadSequence.current) return;
+      if (!res.data?.success) throw new Error(res.data?.message || t('table_selection.failed'));
+      const rows: RedemptionRow[] = res.data.data || [];
+      setData(rows);
+      setTotal(res.data.total ?? rows.length);
+      setPageIndex(p);
+      setPageSize(size);
+      setAppliedKeyword(keyword);
+    } catch (error) {
+      if (sequence !== loadSequence.current) return;
+      setData([]);
+      setTotal(0);
+      notify({ type: 'error', message: (error as Error)?.message || t('table_selection.failed') });
     } finally {
-      setLoading(false);
+      if (sequence === loadSequence.current) setLoading(false);
     }
   };
 
@@ -117,28 +139,14 @@ export function RedemptionsPage() {
     }
   }, [sortBy, sortOrder]);
 
-  const search = async () => {
-    if (!searchKeyword.trim()) return load(0, pageSize);
-    setLoading(true);
-    try {
-      // Unified API call - complete URL with /api prefix
-      let url = `/api/redemption/search?keyword=${encodeURIComponent(searchKeyword)}`;
-      if (sortBy) url += `&sort=${sortBy}&order=${sortOrder}`;
-      url += `&size=${pageSize}`;
-      const res = await api.get(url);
-      const { success, data } = res.data;
-      if (success) {
-        setData(data);
-        setPageIndex(0);
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
+  const search = () => load(0, pageSize, searchKeyword.trim());
 
   const columns: ColumnDef<RedemptionRow>[] = [
-    { header: tr('columns.id', 'ID'), accessorKey: 'id' },
-    { header: tr('columns.name', 'Name'), accessorKey: 'name' },
+    {
+      header: tr('columns.name', 'Name'),
+      accessorKey: 'name',
+      cell: ({ row }) => <NameWithId name={row.original.name} refId={redemptionRef(row.original)} idLabel={tr('columns.id', 'ID')} />,
+    },
     { header: tr('columns.code', 'Code'), accessorKey: 'key' },
     {
       header: tr('columns.quota', 'Quota'),
@@ -164,17 +172,17 @@ export function RedemptionsPage() {
       header: tr('columns.actions', 'Actions'),
       cell: ({ row }) => (
         <ResponsiveActionGroup justify="start">
-          <ListActionButton variant="outline" size="sm" onClick={() => navigate(`/redemptions/edit/${row.original.id}`)}>
+          <ListActionButton variant="outline" size="sm" onClick={() => navigate(`/redemptions/edit/${redemptionRef(row.original)}`)}>
             {tr('actions.edit', 'Edit')}
           </ListActionButton>
           <ListActionButton
             variant="outline"
             size="sm"
-            onClick={() => manage(row.original.id, row.original.status === 1 ? 'disable' : 'enable', row.index)}
+            onClick={() => manage(redemptionRef(row.original), row.original.status === 1 ? 'disable' : 'enable', row.index)}
           >
             {row.original.status === 1 ? tr('actions.disable', 'Disable') : tr('actions.enable', 'Enable')}
           </ListActionButton>
-          <ListActionButton variant="destructive" size="sm" onClick={() => manage(row.original.id, 'delete', row.index)}>
+          <ListActionButton variant="destructive" size="sm" onClick={() => manage(redemptionRef(row.original), 'delete', row.index)}>
             {tr('actions.delete', 'Delete')}
           </ListActionButton>
         </ResponsiveActionGroup>
@@ -182,20 +190,37 @@ export function RedemptionsPage() {
     },
   ];
 
-  const manage = async (id: number, action: 'enable' | 'disable' | 'delete', idx: number) => {
-    let res: any;
-    if (action === 'delete') {
-      // Unified API call - complete URL with /api prefix
-      res = await api.delete(`/api/redemption/${id}`);
-    } else {
-      const body: any = { id, status: action === 'enable' ? 1 : 2 };
-      res = await api.put('/api/redemption/?status_only=true', body);
-    }
-    if (res.data?.success) {
+  const manage = async (id: string | number, action: 'enable' | 'disable' | 'delete', idx: number) => {
+    try {
+      let res: any;
+      if (action === 'delete') {
+        // Unified API call - complete URL with /api prefix
+        res = await api.delete(`/api/redemption/${id}`);
+      } else {
+        const body: any = { ...redemptionRefPayload(id), status: action === 'enable' ? 1 : 2 };
+        res = await api.put('/api/redemption/?status_only=true', body);
+      }
+      if (!res.data?.success) {
+        notify({
+          type: 'error',
+          title: tr('notifications.action_failed_title', 'Action failed'),
+          message: res.data?.message || tr('notifications.action_failed_message', 'Unable to apply change.'),
+        });
+        return;
+      }
       const next = [...data];
       if (action === 'delete') next.splice(idx, 1);
       else next[idx].status = action === 'enable' ? 1 : 2;
       setData(next);
+    } catch (error) {
+      notify({
+        type: 'error',
+        title: tr('notifications.action_failed_title', 'Action failed'),
+        message:
+          (error as any)?.response?.data?.message ||
+          (error as Error)?.message ||
+          tr('notifications.action_failed_message', 'Unable to apply change.'),
+      });
     }
   };
 
@@ -219,7 +244,7 @@ export function RedemptionsPage() {
       title={tr('title', 'Redemptions')}
       description={tr('description', 'Manage recharge codes')}
       actions={
-        <div className={cn('flex gap-2 flex-wrap', isMobile ? 'w-full overflow-x-auto pb-1' : 'items-center')}>
+        <div className={cn('flex gap-2 flex-wrap max-w-full', isMobile ? 'w-full flex-col' : 'items-center')}>
           <Button
             onClick={() => navigate('/redemptions/add')}
             className={cn('whitespace-nowrap', isMobile ? 'w-full touch-target' : '')}
@@ -247,32 +272,32 @@ export function RedemptionsPage() {
       }
     >
       <Card className="border-0 md:border shadow-none md:shadow-sm">
-        <CardContent className={cn(isMobile ? 'p-2' : 'p-6')}>
-          <div className={cn('flex gap-2 mb-3 flex-wrap', isMobile ? 'w-full' : 'items-center')}>
-            <SearchableDropdown
-              value={searchKeyword}
-              placeholder={tr('search.placeholder', 'Search redemptions by name...')}
-              searchPlaceholder={tr('search.dropdown_placeholder', 'Type redemption name...')}
-              options={[]}
-              searchEndpoint="/api/redemption/search"
-              transformResponse={(data) =>
-                Array.isArray(data)
-                  ? data.map((r: any) => ({
-                      key: String(r.id),
-                      value: r.name,
-                      text: r.name,
-                    }))
-                  : []
-              }
-              onChange={(value) => setSearchKeyword(value)}
-              clearable
-              className={cn(isMobile ? 'w-full' : 'max-w-md')}
-            />
-            <Button onClick={search} disabled={loading} className={cn(isMobile ? 'w-full touch-target' : '')}>
-              {tr('actions.search', 'Search')}
-            </Button>
-          </div>
+        <CardContent className={cn(isMobile ? 'p-3' : 'p-6')}>
           <DataTable
+            searchControl={
+              <SearchableDropdown
+                value={searchKeyword}
+                placeholder={tr('search.placeholder', 'Search redemptions by name or UUID...')}
+                searchPlaceholder={tr('search.dropdown_placeholder', 'Type redemption name...')}
+                options={[]}
+                searchEndpoint="/api/redemption/search"
+                transformResponse={(data) =>
+                  Array.isArray(data)
+                    ? data.map((r: any) => ({
+                        key: String(r.uuid || r.id || ''),
+                        value: r.name,
+                        text: r.name,
+                      }))
+                    : []
+                }
+                onChange={(value) => setSearchKeyword(value)}
+                clearable
+                className="table-toolbar-control"
+              />
+            }
+            onSearchSubmit={search}
+            selectionScope={JSON.stringify([searchKeyword.trim(), appliedKeyword])}
+            selectionDisabled={searchKeyword.trim() !== appliedKeyword}
             columns={columns}
             data={data}
             pageIndex={pageIndex}

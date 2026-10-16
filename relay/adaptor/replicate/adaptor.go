@@ -15,14 +15,14 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/meta"
-	"github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/meta"
+	"github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/relaymode"
 )
 
 type Adaptor struct {
@@ -114,10 +114,11 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 		}
 	}
 
-	// Image models are not supported via chat API
-	// if pricing, ok := ModelRatios[request.Model]; ok && pricing.Image != nil {
-	// 	return nil, errors.Errorf("model %s is an image model, please use image API", request.Model)
-	// }
+	// Image models are not supported via chat API. They must stay on the
+	// image relay path so per-image billing is applied instead of token billing.
+	if pricing, ok := ModelRatios[request.Model]; ok && pricing.Image != nil {
+		return nil, errors.Errorf("model %s is an image model, please use image API", request.Model)
+	}
 
 	replicateRequest := ReplicateChatRequest{
 		Input: ChatInput{
@@ -143,8 +144,8 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 	if request.FrequencyPenalty != nil {
 		replicateRequest.Input.FrequencyPenalty = *request.FrequencyPenalty
 	}
-	if request.MaxTokens > 0 {
-		replicateRequest.Input.MaxTokens = request.MaxTokens
+	if request.MaxCompletionTokens != nil && *request.MaxCompletionTokens > 0 {
+		replicateRequest.Input.MaxTokens = *request.MaxCompletionTokens
 	} else if request.MaxTokens == 0 {
 		replicateRequest.Input.MaxTokens = config.DefaultMaxToken
 	}
@@ -298,9 +299,15 @@ func (a *Adaptor) Init(meta *meta.Meta) {
 	a.meta = meta
 }
 
+// GetRequestURL resolves the upstream model URL only when the relay mode uses
+// the matching billing unit. This also protects callers bypassing conversion.
 func (a *Adaptor) GetRequestURL(meta *meta.Meta) (string, error) {
 	if !slices.Contains(ModelList, meta.OriginModelName) {
 		return "", errors.Errorf("model %s not supported", meta.OriginModelName)
+	}
+	if pricing, ok := ModelRatios[meta.OriginModelName]; ok && pricing.Image != nil &&
+		meta.Mode != relaymode.ImagesGenerations && meta.Mode != relaymode.ImagesEdits {
+		return "", errors.Errorf("model %s is an image model, please use image API", meta.OriginModelName)
 	}
 
 	return fmt.Sprintf("https://api.replicate.com/v1/models/%s/predictions", meta.OriginModelName), nil

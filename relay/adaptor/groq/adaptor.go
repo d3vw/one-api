@@ -3,6 +3,7 @@ package groq
 import (
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Laisky/errors/v2"
@@ -10,14 +11,20 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai_compatible"
-	"github.com/songquanpeng/one-api/relay/meta"
-	"github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/adaptor/openai_compatible"
+	"github.com/Laisky/one-api/relay/meta"
+	"github.com/Laisky/one-api/relay/model"
 )
 
 type Adaptor struct {
 	adaptor.DefaultPricingMethods
+}
+
+type groqUnsupportedContent struct {
+	messageIndex int
+	role         string
+	contentTypes []string
 }
 
 func (a *Adaptor) GetChannelName() string {
@@ -25,7 +32,7 @@ func (a *Adaptor) GetChannelName() string {
 }
 
 func (a *Adaptor) GetModelList() []string {
-	return adaptor.GetModelListFromPricing(ModelRatios)
+	return slices.Clone(ModelList)
 }
 
 // GetDefaultModelPricing returns the pricing information for Groq models
@@ -102,12 +109,13 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 		promotedEffort = true
 	}
 
-	// Normalize/guard: Groq GPT-OSS reasoning_effort supports {low, medium, high}.
-	// If callers send unsupported values (e.g. "minimal" from GPT-5 semantics),
-	// drop it to avoid upstream 400s.
+	// Normalize/guard against model-specific reasoning_effort values. GPT-OSS
+	// models advertise low/medium/high, Qwen 3.6 advertises none/default, and
+	// known models without a published effort vocabulary drop the field.
+	// Unknown custom models retain the conservative GPT-OSS set.
 	if request.ReasoningEffort != nil {
 		val := strings.ToLower(strings.TrimSpace(*request.ReasoningEffort))
-		if val != "low" && val != "medium" && val != "high" {
+		if !groqReasoningEffortAllowed(request.Model, val) {
 			logger.Debug("dropping unsupported groq reasoning_effort",
 				zap.String("model", request.Model),
 				zap.String("reasoning_effort", val),
@@ -125,9 +133,50 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 		request.Reasoning = nil
 	}
 
+	// GPT-OSS on Groq accepts text-only chat content. Reject image/audio parts early
+	// so callers get a deterministic 4xx with actionable guidance.
+	if isGroqTextOnlyModel(request.Model) {
+		if unsupported := firstUnsupportedGroqContent(request.Messages); unsupported != nil {
+			logger.Debug("rejecting unsupported groq multimodal request content",
+				zap.String("model", request.Model),
+				zap.Int("message_index", unsupported.messageIndex),
+				zap.String("message_role", unsupported.role),
+				zap.Strings("content_types", unsupported.contentTypes),
+			)
+			return nil, errors.Errorf(
+				"validation failed: groq model %q only supports text content in chat messages; messages[%d] (role=%q) contains unsupported content types: %s",
+				request.Model,
+				unsupported.messageIndex,
+				unsupported.role,
+				strings.Join(unsupported.contentTypes, ","),
+			)
+		}
+	}
+
 	request.TopK = nil // Groq does not support TopK
 
 	return request, nil
+}
+
+// groqReasoningEffortAllowed reports whether a normalized reasoning effort is
+// published for the requested Groq model. Unknown models use the conservative
+// low/medium/high set to avoid forwarding provider-specific values blindly.
+func groqReasoningEffortAllowed(modelName, effort string) bool {
+	if config, ok := ModelRatios[modelName]; ok {
+		for _, supported := range config.SupportedReasoningEfforts {
+			if effort == strings.ToLower(strings.TrimSpace(supported)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	switch effort {
+	case "low", "medium", "high":
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, request *model.ImageRequest) (any, error) {
@@ -140,6 +189,11 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, meta *meta.Meta, requestBody io.Reader) (*http.Response, error) {
+	requestBody, err := prepareGroqRequestBody(meta, requestBody)
+	if err != nil {
+		return nil, err
+	}
+
 	// Log request details for debugging
 	logger := gmw.GetLogger(c)
 	logger.Debug("sending request to groq",
@@ -165,4 +219,111 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Met
 		}
 		return openai_compatible.Handler(c, resp, promptTokens, modelName)
 	})
+}
+
+// isGroqTextOnlyModel reports whether the target Groq model currently accepts text-only
+// chat content blocks.
+func isGroqTextOnlyModel(modelName string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(modelName))
+	return strings.HasPrefix(normalized, "openai/gpt-oss")
+}
+
+// firstUnsupportedGroqContent finds the first message that includes non-text content
+// parts for models that require text-only content.
+func firstUnsupportedGroqContent(messages []model.Message) *groqUnsupportedContent {
+	for idx, msg := range messages {
+		contentTypes := nonTextGroqContentTypes(msg.Content)
+		if len(contentTypes) == 0 {
+			continue
+		}
+		role := strings.TrimSpace(msg.Role)
+		if role == "" {
+			role = "unknown"
+		}
+		return &groqUnsupportedContent{
+			messageIndex: idx,
+			role:         role,
+			contentTypes: contentTypes,
+		}
+	}
+
+	return nil
+}
+
+// nonTextGroqContentTypes returns non-text content types observed in a message content
+// payload, deduplicated and sorted for stable logging/error output.
+func nonTextGroqContentTypes(content any) []string {
+	var nonText []string
+
+	addNonText := func(partType string) {
+		normalized := normalizeGroqContentType(partType)
+		if normalized == "" || normalized == model.ContentTypeText {
+			return
+		}
+		nonText = append(nonText, normalized)
+	}
+
+	switch typed := content.(type) {
+	case nil, string:
+		// text-only by definition.
+	case []model.MessageContent:
+		for _, part := range typed {
+			partType := strings.TrimSpace(part.Type)
+			switch {
+			case partType == "" && part.Text != nil:
+				addNonText(model.ContentTypeText)
+			case partType == "" && part.ImageURL != nil:
+				addNonText(model.ContentTypeImageURL)
+			case partType == "" && part.InputAudio != nil:
+				addNonText(model.ContentTypeInputAudio)
+			default:
+				addNonText(partType)
+			}
+		}
+	case []any:
+		for _, rawPart := range typed {
+			partMap, ok := rawPart.(map[string]any)
+			if !ok {
+				addNonText("unknown")
+				continue
+			}
+
+			partType, _ := partMap["type"].(string)
+			partType = strings.TrimSpace(partType)
+			switch {
+			case partType == "" && partMap["text"] != nil:
+				addNonText(model.ContentTypeText)
+			case partType == "" && partMap["image_url"] != nil:
+				addNonText(model.ContentTypeImageURL)
+			case partType == "" && partMap["input_audio"] != nil:
+				addNonText(model.ContentTypeInputAudio)
+			case partType == "":
+				addNonText("unknown")
+			default:
+				addNonText(partType)
+			}
+		}
+	default:
+		addNonText("unknown")
+	}
+
+	if len(nonText) == 0 {
+		return nil
+	}
+
+	slices.Sort(nonText)
+	return slices.Compact(nonText)
+}
+
+// normalizeGroqContentType normalizes OpenAI/Responses content type names to Groq chat
+// content type names for validation.
+func normalizeGroqContentType(partType string) string {
+	switch strings.ToLower(strings.TrimSpace(partType)) {
+	case "", "text", "input_text", "output_text":
+		return model.ContentTypeText
+	case "input_image":
+		return model.ContentTypeImageURL
+	default:
+		return strings.ToLower(strings.TrimSpace(partType))
+	}
 }

@@ -2,6 +2,7 @@ package common
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -10,8 +11,8 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/go-redis/redis/v8"
 
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/logger"
 )
 
 // RDB exposes the active Redis client used throughout the application.
@@ -51,7 +52,11 @@ func InitRedisClient() (err error) {
 		logger.Logger.Info("Redis is enabled")
 		opt, err := redis.ParseURL(redisConnString)
 		if err != nil {
-			logger.Logger.Fatal("failed to parse Redis connection string", zap.Error(err))
+			// URI parser errors can embed the complete credential-bearing URL.
+			logger.Logger.Fatal("failed to parse Redis connection string",
+				zap.String("connection_string", logger.Redact(config.RedisConnString)),
+				zap.String("error", logger.Redact(err)),
+				zap.String("error_type", fmt.Sprintf("%T", err)))
 		}
 		RDB = redis.NewClient(opt)
 	} else {
@@ -78,7 +83,11 @@ func InitRedisClient() (err error) {
 func ParseRedisOption() *redis.Options {
 	opt, err := redis.ParseURL(config.RedisConnString)
 	if err != nil {
-		logger.Logger.Fatal("failed to parse Redis connection string", zap.Error(err))
+		// URI parser errors can embed the complete credential-bearing URL.
+		logger.Logger.Fatal("failed to parse Redis connection string",
+			zap.String("connection_string", logger.Redact(config.RedisConnString)),
+			zap.String("error", logger.Redact(err)),
+			zap.String("error_type", fmt.Sprintf("%T", err)))
 	}
 	return opt
 }
@@ -90,7 +99,8 @@ func RedisSet(ctx context.Context, key string, value string, expiration time.Dur
 	}
 	err := RDB.Set(ctx, key, value, expiration).Err()
 	if err != nil {
-		return errors.Wrapf(err, "failed to set redis key: %s", key)
+		// Cache keys can contain credentials; callers may log this error.
+		return errors.Wrap(err, "failed to set redis key")
 	}
 	return nil
 }
@@ -103,7 +113,8 @@ func RedisGet(ctx context.Context, key string) (string, error) {
 	}
 	val, err := RDB.Get(ctx, key).Result()
 	if err != nil {
-		return "", errors.Wrapf(err, "failed to get redis key: %s", key)
+		// Cache keys can contain credentials; callers may log this error.
+		return "", errors.Wrap(err, "failed to get redis key")
 	}
 	return val, nil
 }
@@ -115,7 +126,8 @@ func RedisDel(ctx context.Context, key string) error {
 	}
 	err := RDB.Del(ctx, key).Err()
 	if err != nil {
-		return errors.Wrapf(err, "failed to delete redis key: %s", key)
+		// Cache keys can contain credentials; callers may log this error.
+		return errors.Wrap(err, "failed to delete redis key")
 	}
 	return nil
 }

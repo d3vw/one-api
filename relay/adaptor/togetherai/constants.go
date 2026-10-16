@@ -1,24 +1,30 @@
 package togetherai
 
 import (
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/billing/ratio"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/billing/ratio"
 )
 
-// ModelRatios contains all supported models and their pricing ratios
-// Model list is derived from the keys of this map, eliminating redundancy
-// Based on Together AI pricing: https://docs.together.ai/docs/inference-models
-var ModelRatios = map[string]adaptor.ModelConfig{
-	// Together AI Models - Based on https://docs.together.ai/docs/inference-models
-	"meta-llama/Llama-3-70b-chat-hf":          {Ratio: 0.9 * ratio.MilliTokensUsd, CompletionRatio: 1},
-	"deepseek-ai/deepseek-coder-33b-instruct": {Ratio: 0.8 * ratio.MilliTokensUsd, CompletionRatio: 1},
-	"mistralai/Mixtral-8x22B-Instruct-v0.1":   {Ratio: 1.2 * ratio.MilliTokensUsd, CompletionRatio: 1},
-	"Qwen/Qwen1.5-72B-Chat":                   {Ratio: 0.9 * ratio.MilliTokensUsd, CompletionRatio: 1},
-}
+// Model definitions are production Go code: edit the relevant models_*.go file.
+// These defaults preserve the effective configuration at a8782e3dc0dad7704acb0d008e7d30a26096338d.
+// Provider-specific prices, unknown fields, and retained historical IDs remain distinct.
+// Source: https://docs.together.ai/docs/serverless-models
+// ModelRatios contains each provider model exactly once, with no patch overlays.
+var ModelRatios = adaptor.JoinModelCatalogs(
+	black_forest_labsModels(),
+	deepseek_aiModels(),
+	googleModels(),
+	otherModels(),
+	qwenModels(),
+)
 
-// ModelList derived from ModelRatios for backward compatibility
+// ModelList retains the existing channel discovery interface.
 var ModelList = adaptor.GetModelListFromPricing(ModelRatios)
 
-// TogetherAIToolingDefaults notes that Together AI documentation covers model pricing only; tool metering is not published (retrieved 2025-11-12).
-// Source: https://r.jina.ai/https://docs.together.ai/docs/inference-models
+// TogetherAIToolingDefaults retains this provider's separately metered tool defaults.
 var TogetherAIToolingDefaults = adaptor.ChannelToolConfig{}
+
+// nativeRate converts a USD per-million input-unit price into billing ratios.
+// It accepts the published amount and returns the existing float64 calculation,
+// preserving established rounding for token and character fallback tariffs.
+func nativeRate(amount float64) float64 { return amount * ratio.MilliTokensUsd }

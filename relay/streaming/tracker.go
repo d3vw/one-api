@@ -9,11 +9,12 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
-	quotautil "github.com/songquanpeng/one-api/relay/quota"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/identity"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay/adaptor"
+	relaymodel "github.com/Laisky/one-api/relay/model"
+	quotautil "github.com/Laisky/one-api/relay/quota"
 )
 
 // ErrQuotaExceeded indicates the user's quota was exhausted during streaming.
@@ -28,10 +29,15 @@ type QuotaTrackerParams struct {
 	ModelName              string
 	PromptTokens           int
 	ModelRatio             float64
+	ChannelModelRatio      map[string]float64
 	GroupRatio             float64
 	PreConsumedQuota       int64
+	QuotedQuota            int64
+	TokenCounter           func(string, string) int
+	ChannelModelConfigs    map[string]model.ModelConfigLocal
 	ChannelCompletionRatio map[string]float64
 	PricingAdaptor         adaptor.Adaptor
+	RequestTime            time.Time
 	FlushInterval          time.Duration
 	Logger                 *zap.Logger
 	Ctx                    context.Context
@@ -70,6 +76,21 @@ func NewQuotaTracker(params QuotaTrackerParams) *QuotaTracker {
 	return tracker
 }
 
+// userRef resolves the identity of the user this tracker bills. The tracker's
+// logger is not necessarily request-bound (it defaults to a no-op logger), so
+// log sites must carry the identity explicitly.
+//
+// Return values:
+//   - identity.UserRef: the request identity's user when available, otherwise a
+//     ref carrying only the configured user id.
+func (t *QuotaTracker) userRef() identity.UserRef {
+	ref := identity.FromContext(t.params.Ctx).User
+	if ref.ID == 0 {
+		ref.ID = t.params.UserID
+	}
+	return ref
+}
+
 // StoreTracker attaches the tracker to the gin context for downstream access.
 func StoreTracker(c *gin.Context, tracker *QuotaTracker) {
 	if c == nil {
@@ -92,7 +113,7 @@ func FromContext(c *gin.Context) *QuotaTracker {
 }
 
 // RecordCompletionTokens registers newly generated completion tokens and
-// performs incremental billing when the flush interval elapses. The delta should
+// atomically funds every additional unreserved observation. The delta should
 // represent text tokens only; prompt tokens are handled via pre-consumption.
 func (t *QuotaTracker) RecordCompletionTokens(delta int) error {
 	if delta <= 0 {
@@ -101,6 +122,13 @@ func (t *QuotaTracker) RecordCompletionTokens(delta int) error {
 
 	t.mu.Lock()
 	t.completionSum += delta
+	// New output after a cumulative receipt is not covered by that receipt.
+	// Preserve its input/cache dimensions but mark the growing output estimated.
+	if t.finalUsage != nil {
+		t.finalUsage.CompletionTokens = t.completionSum
+		t.finalUsage.TotalTokens = t.finalUsage.PromptTokens + t.completionSum
+		t.finalUsage.BillingEstimateReason = "stream_output_after_last_receipt"
+	}
 	err := t.flushLocked(false)
 	t.mu.Unlock()
 	if err != nil {
@@ -116,11 +144,26 @@ func (t *QuotaTracker) UpdateFinalUsage(usage *relaymodel.Usage) {
 		return
 	}
 	t.mu.Lock()
-	t.finalUsage = usage
-	if usage.PromptTokens > 0 {
-		t.params.PromptTokens = usage.PromptTokens
+	clone := *usage
+	if usage.PromptTokensDetails != nil {
+		details := *usage.PromptTokensDetails
+		clone.PromptTokensDetails = &details
 	}
-	t.completionSum = usage.CompletionTokens
+	if usage.CompletionTokensDetails != nil {
+		details := *usage.CompletionTokensDetails
+		clone.CompletionTokensDetails = &details
+	}
+	clone.PromptTokens = max(clone.PromptTokens, 0)
+	clone.CompletionTokens = max(clone.CompletionTokens, 0)
+	if clone.BillingEstimateReason != "" {
+		clone.PromptTokens = max(clone.PromptTokens, t.params.PromptTokens)
+		clone.CompletionTokens = max(clone.CompletionTokens, t.completionSum)
+		clone.TotalTokens = max(clone.TotalTokens, clone.PromptTokens+clone.CompletionTokens)
+		clone.BillingEstimateQuotaFloor = max(clone.BillingEstimateQuotaFloor, t.params.QuotedQuota)
+	}
+	t.finalUsage = &clone
+	t.params.PromptTokens = clone.PromptTokens
+	t.completionSum = clone.CompletionTokens
 	t.mu.Unlock()
 }
 
@@ -179,9 +222,9 @@ func (t *QuotaTracker) flushLocked(force bool) error {
 	}
 
 	now := time.Now()
-	if !force && now.Sub(t.lastFlush) < t.params.FlushInterval {
-		return nil
-	}
+	// FlushInterval is retained for configuration/API compatibility, but is not
+	// permission to spend unfunded credit. Existing reserved work causes no DB
+	// debit here; every positive excess must atomically acquire owner/token funds.
 
 	targetQuota := t.computeTargetQuotaLocked()
 	delta := targetQuota - t.chargedQuota
@@ -207,8 +250,7 @@ func (t *QuotaTracker) flushLocked(force bool) error {
 
 	if err := model.CacheDecreaseUserQuota(ctx, t.params.UserID, delta); err != nil {
 		t.params.Logger.Warn("streaming quota tracker failed to update user cache",
-			zap.Int("user_id", t.params.UserID),
-			zap.Error(err))
+			append(t.userRef().Zap(), zap.Error(err))...)
 	}
 
 	t.chargedQuota += delta
@@ -222,9 +264,12 @@ func (t *QuotaTracker) computeTargetQuotaLocked() int64 {
 		Usage:                  usage,
 		ModelName:              t.params.ModelName,
 		ModelRatio:             t.params.ModelRatio,
+		ChannelModelRatio:      t.params.ChannelModelRatio,
 		GroupRatio:             t.params.GroupRatio,
+		ChannelModelConfigs:    t.params.ChannelModelConfigs,
 		ChannelCompletionRatio: t.params.ChannelCompletionRatio,
 		PricingAdaptor:         t.params.PricingAdaptor,
+		RequestTime:            t.params.RequestTime,
 	})
 	target := max(result.TotalQuota-t.params.PreConsumedQuota, 0)
 	return target
@@ -234,12 +279,12 @@ func (t *QuotaTracker) ensureQuotaLocked(delta int64) error {
 	if delta <= 0 {
 		return nil
 	}
-	remaining, err := model.GetUserQuota(t.params.UserID)
+	remaining, err := model.CacheGetUserQuota(t.params.Ctx, t.params.UserID)
 	if err != nil {
 		return errors.Wrap(err, "get user quota during streaming flush")
 	}
 	if remaining < delta {
-		return ErrQuotaExceeded
+		return errors.WithStack(ErrQuotaExceeded)
 	}
 	return nil
 }
@@ -248,12 +293,17 @@ func (t *QuotaTracker) currentUsageLocked() *relaymodel.Usage {
 	if t.finalUsage != nil {
 		// Return a defensive copy to avoid accidental mutation downstream.
 		clone := *t.finalUsage
+		if clone.BillingEstimateReason != "" {
+			clone.BillingEstimateQuotaFloor = max(clone.BillingEstimateQuotaFloor, t.params.QuotedQuota)
+		}
 		return &clone
 	}
 	total := t.params.PromptTokens + t.completionSum
 	return &relaymodel.Usage{
-		PromptTokens:     t.params.PromptTokens,
-		CompletionTokens: t.completionSum,
-		TotalTokens:      total,
+		BillingEstimateReason:     "stream_usage_not_reported",
+		BillingEstimateQuotaFloor: t.params.QuotedQuota,
+		PromptTokens:              t.params.PromptTokens,
+		CompletionTokens:          t.completionSum,
+		TotalTokens:               total,
 	}
 }

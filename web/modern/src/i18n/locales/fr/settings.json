@@ -21,10 +21,31 @@
       "top_up_link": "Lien de recharge",
       "top_up_link_desc": "Lien externe permettant aux utilisateurs d'acheter ou de recharger du quota."
     },
+    "group_ratio": {
+      "description": "Configurez les multiplicateurs de facturation par groupe de canaux. Ajoutez un nouveau groupe simplement en ajoutant une entrée ici.",
+      "fix_errors_first": "Veuillez corriger les erreurs JSON avant d'enregistrer.",
+      "format": "Formater le JSON",
+      "help": "Objet JSON dont les clés sont des noms de groupes et les valeurs des multiplicateurs appliqués au prix de base (par ex. vip : 0,8 signifie 20 % de remise).",
+      "invalid_entries": "Ces entrées de groupe doivent utiliser un nombre ≥ 0 et une clé non vide : {{keys}}",
+      "invalid_json": "Erreur d'analyse JSON : {{message}}",
+      "label": "Ratio des groupes (JSON)",
+      "save": "Enregistrer le ratio des groupes",
+      "save_failed": "Échec de l'enregistrement du ratio des groupes",
+      "saved_message": "Ratio des groupes mis à jour.",
+      "saved_success": "Enregistré",
+      "saving": "Enregistrement...",
+      "shape_invalid": "Le ratio des groupes doit être un objet JSON de la forme { \"nomGroupe\" : ratio }.",
+      "title": "Groupes et ratios",
+      "unsaved": "Modifications non enregistrées"
+    },
     "loading": "Chargement des paramètres opérationnels...",
     "logs": {
       "clear_button": "Effacer les journaux avant cette date",
       "clear_failed": "Impossible d'effacer les journaux : {{message}}",
+      "clear_failed_message": "Impossible d'effacer les journaux.",
+      "clear_failed_title": "Échec de la suppression",
+      "clear_success_message": "Les journaux historiques ont été effacés.",
+      "clear_success_title": "Journaux effacés",
       "clear_warning": "Cela supprimera définitivement tous les journaux antérieurs à la date sélectionnée.",
       "cleared_success": "{{count}} journaux effacés !",
       "description": "Nettoyez les journaux historiques pour libérer de l'espace de stockage",
@@ -32,11 +53,11 @@
     },
     "monitoring": {
       "automatic_disable_channel": "Désactivation automatique des canaux",
-      "automatic_disable_channel_desc": "Désactive automatiquement les canaux présentant des échecs répétés.",
+      "automatic_disable_channel_desc": "Désactive automatiquement un canal lorsque son contrôle échoue sur une erreur d'identifiants, de quota ou de permissions, lorsque le fournisseur est injoignable, ou lorsqu'il dépasse le seuil de temps de réponse ci-dessous. Une seule erreur 5xx amont ne désactive pas un canal.\n\nLe contrôle sonde chaque canal avec son modèle de test (ou son modèle chat le moins cher). Les canaux réglés sur SKIP, et ceux sans modèle au format chat, sont ignorés et jamais désactivés.",
       "automatic_enable_channel": "Réactivation automatique",
-      "automatic_enable_channel_desc": "Réactive automatiquement les canaux précédemment désactivés lorsqu'ils redeviennent stables.",
+      "automatic_enable_channel_desc": "Réactive automatiquement un canal désactivé dès que son contrôle réussit à nouveau. Les canaux ignorés ne sont jamais réactivés automatiquement, puisqu'ils ne sont jamais sondés.",
       "channel_disable_threshold": "Seuil de désactivation",
-      "channel_disable_threshold_desc": "Taux d'échec (en %) à partir duquel un canal est désactivé automatiquement. Valeur par défaut : 5 %.",
+      "channel_disable_threshold_desc": "Limite de temps de réponse du contrôle de canal, en SECONDES. Un canal plus lent est désactivé même si le sondage a réussi. Par défaut 5 secondes ; 0 désactive le contrôle de latence. Ce n'est pas un taux d'échec.",
       "description": "Configurer les seuils de surveillance et la gestion des canaux",
       "quota_remind_threshold": "Seuil d'alerte de quota",
       "quota_remind_threshold_desc": "Lorsque le quota restant passe sous cette valeur, les utilisateurs sont avertis.",
@@ -55,7 +76,11 @@
       "quota_for_new_user_desc": "Quota initial accordé à chaque nouvel utilisateur inscrit.",
       "save": "Enregistrer les paramètres de quota",
       "title": "Paramètres de quota"
-    }
+    },
+    "save_failed_generic": "Impossible d'enregistrer le paramètre.",
+    "save_failed_title": "Échec de l'enregistrement",
+    "save_success_message": "Les modifications ont été enregistrées avec succès.",
+    "save_success_title": "Paramètres enregistrés"
   },
   "other_settings": {
     "branding": {
@@ -66,7 +91,7 @@
       "system_name": "Nom du système",
       "system_name_desc": "Nom d'affichage du système utilisé dans l'interface et les e-mails.",
       "theme": "Thème",
-      "theme_desc": "Nom du thème UI (default, berry, air, modern).",
+      "theme_desc": "Nom du thème UI (berry, air, modern).",
       "title": "Image de marque du système"
     },
     "content": {
@@ -90,6 +115,10 @@
       "title": "Gestion du contenu"
     },
     "loading": "Chargement des autres paramètres...",
+    "save_failed_message": "Impossible d'enregistrer le paramètre.",
+    "save_failed_title": "Échec de l'enregistrement",
+    "save_success_message": "Paramètre enregistré avec succès.",
+    "save_success_title": "Enregistré",
     "updates": {
       "check_update": "Rechercher des mises à jour",
       "description": "Vérifier les mises à jour et gérer la version du système",
@@ -101,24 +130,105 @@
   "personal_settings": {
     "access_token": {
       "description": "Générez des tokens d'accès et des liens d'invitation.",
+      "generate_failed": "Échec de la génération du token d'accès.",
       "generate_token": "Générer un token d'accès",
       "get_invite_link": "Obtenir un lien d'invitation",
+      "invite_failed": "Impossible d'obtenir le lien d'invitation.",
       "title": "Token d'accès et invitation"
     },
+    "oauth_binding": {
+      "bind_failed": "Échec du démarrage du flux de liaison",
+      "bind_lark": "Lier Lark",
+      "bind_oidc": "Lier OIDC",
+      "binding": "Liaison en cours...",
+      "bound_lark": "Compte Lark lié",
+      "bound_oidc": "Compte OIDC lié",
+      "description": "Liez des fournisseurs d'identité tiers à votre compte pour une connexion en un clic.",
+      "lark_label": "Lark",
+      "not_bound": "Non lié",
+      "oidc_label": "OIDC",
+      "title": "Liaisons de compte",
+      "unbind_failed": "Échec de la dissociation du compte",
+      "unbind_lark": "Dissocier Lark",
+      "unbind_oidc": "Dissocier OIDC",
+      "unbind_success": "Compte dissocié avec succès"
+    },
+    "passkey": {
+      "delete_button": "Supprimer",
+      "delete_confirm": "Êtes-vous sûr de vouloir supprimer ce passkey ?",
+      "description": "Utilisez la biométrie, les clés de sécurité ou votre appareil pour vous connecter sans mot de passe.",
+      "errors": {
+        "delete_failed": "Échec de la suppression du passkey",
+        "load_failed": "Échec du chargement des passkeys",
+        "not_supported": "Les passkeys ne sont pas pris en charge dans ce navigateur",
+        "register_failed": "Échec de l'enregistrement du passkey",
+        "rename_failed": "Échec du renommage du passkey",
+        "webauthn_unavailable": "WebAuthn n'est pas disponible"
+      },
+      "list_title": "Vos Passkeys",
+      "name_label": "Nom du Passkey",
+      "name_placeholder": "p. ex. MacBook Touch ID",
+      "no_passkeys": "Aucun passkey enregistré.",
+      "no_passkeys_desc": "Ajoutez un passkey pour activer la connexion sans mot de passe avec la biométrie ou une clé de sécurité.",
+      "not_supported_desc": "Votre navigateur ne prend pas en charge les passkeys. Essayez un navigateur moderne comme Chrome, Safari ou Edge.",
+      "processing": "Traitement...",
+      "recommended": "Recommandé",
+      "register_button": "Ajouter un Passkey",
+      "registered": "Enregistré",
+      "rename_button": "Renommer",
+      "rename_placeholder": "Entrez le nouveau nom",
+      "sign_count": "Nombre de connexions",
+      "title": "Passkeys (WebAuthn)"
+    },
     "profile_info": {
+      "bind_email": "Associer l’e-mail",
+      "bind_success": "Adresse e-mail mise à jour avec succès",
+      "binding_email": "Association de l’e-mail...",
       "description": "Mettez à jour vos informations personnelles et paramètres de compte.",
       "display_name": "Nom d'affichage",
       "display_name_placeholder": "Saisissez un nom d'affichage",
       "email": "E-mail",
+      "email_help": "Le changement d’adresse e-mail nécessite une vérification. Envoyez un code à la nouvelle adresse et confirmez-le ci-dessous.",
       "email_placeholder": "Saisissez un e-mail",
+      "email_required": "Une adresse e-mail valide est requise",
+      "email_verification_code_placeholder": "Saisissez le code de vérification par e-mail",
       "failed": "Échec de la mise à jour",
-      "password": "Nouveau mot de passe (laisser vide pour conserver l'actuel)",
-      "password_placeholder": "Saisissez un nouveau mot de passe",
+      "load_failed": "Impossible de charger les informations du profil",
+      "send_code": "Envoyer le code de vérification",
+      "send_code_success": "Code de vérification envoyé. Vérifiez votre boîte de réception.",
+      "sending_code": "Envoi du code...",
       "success": "Profil mis à jour avec succès",
       "title": "Informations du profil",
       "update_button": "Mettre à jour le profil",
       "updating": "Mise à jour...",
-      "username": "Nom d'utilisateur"
+      "username": "Nom d'utilisateur",
+      "username_required": "Le nom d'utilisateur est obligatoire"
+    },
+    "security": {
+      "description": "Gérez vos méthodes de connexion et la protection de votre compte.",
+      "password": {
+        "confirm_password": "Confirmer le mot de passe",
+        "confirm_password_placeholder": "Saisissez à nouveau le nouveau mot de passe",
+        "description": "Utilisez un mot de passe fort et unique comme méthode de connexion de secours.",
+        "failed": "Échec de la mise à jour du mot de passe",
+        "mismatch": "Les mots de passe ne correspondent pas",
+        "new_password": "Nouveau mot de passe",
+        "new_password_placeholder": "Saisissez un nouveau mot de passe",
+        "success": "Mot de passe mis à jour avec succès",
+        "title": "Mot de passe",
+        "update_button": "Mettre à jour le mot de passe",
+        "updating": "Mise à jour..."
+      },
+      "status": {
+        "passkey_off": "Pas de passkey",
+        "passkey_on": "Passkey activé",
+        "password_off": "Pas de mot de passe",
+        "password_on": "Mot de passe défini",
+        "title": "Aperçu de la sécurité",
+        "totp_off": "Pas de TOTP",
+        "totp_on": "TOTP activé"
+      },
+      "title": "Sécurité du compte"
     },
     "totp": {
       "cancel": "Annuler",
@@ -140,6 +250,8 @@
         "setup_failed": "Échec de la configuration TOTP"
       },
       "processing": "Traitement...",
+      "qr_alt": "QR code TOTP",
+      "qr_caption": "Authentification à deux facteurs",
       "secret_key": "Clé secrète (saisie manuelle)",
       "setup_desc": "Suivez ces étapes pour protéger votre compte avec TOTP.",
       "setup_instructions_title": "Instructions de configuration",
@@ -165,18 +277,21 @@
     "title": "Paramètres"
   },
   "system_settings": {
+    "clear": "Effacer",
+    "clear_aria": "Effacer {{key}}",
     "description": "Configurer les paramètres et options globaux du système.",
     "descriptions": {
       "About": "Contenu de la page À propos (Markdown/HTML pris en charge côté frontend).",
       "ApproximateTokenEnabled": "Utiliser une estimation plus rapide du comptage des tokens pour de meilleures performances (légèrement moins précise).",
-      "AutomaticDisableChannelEnabled": "Désactiver automatiquement les canaux présentant des échecs répétés.",
-      "AutomaticEnableChannelEnabled": "Réactiver automatiquement les canaux désactivés lorsqu'ils redeviennent stables.",
-      "ChannelDisableThreshold": "Taux d'échec (en %) entraînant la désactivation automatique d'un canal. Par défaut : 5 %.",
+      "AutomaticDisableChannelEnabled": "Désactive automatiquement un canal lorsque son contrôle échoue sur une erreur d'identifiants, de quota ou de permissions, lorsque le fournisseur est injoignable, ou lorsqu'il dépasse le seuil de temps de réponse ci-dessous. Une seule erreur 5xx amont ne désactive pas un canal.\n\nLe contrôle sonde chaque canal avec son modèle de test (ou son modèle chat le moins cher). Les canaux réglés sur SKIP, et ceux sans modèle au format chat, sont ignorés et jamais désactivés.",
+      "AutomaticEnableChannelEnabled": "Réactive automatiquement un canal désactivé dès que son contrôle réussit à nouveau. Les canaux ignorés ne sont jamais réactivés automatiquement, puisqu'ils ne sont jamais sondés.",
+      "ChannelDisableThreshold": "Limite de temps de réponse du contrôle de canal, en SECONDES. Un canal plus lent est désactivé même si le sondage a réussi. Par défaut 5 secondes ; 0 désactive le contrôle de latence. Ce n'est pas un taux d'échec.",
       "ChatLink": "Lien externe de chat/assistance affiché dans l'interface.",
       "DisplayInCurrencyEnabled": "Afficher l'utilisation et les quotas en devise dans l'interface, selon la conversion configurée.",
       "DisplayTokenStatEnabled": "Afficher les statistiques de tokens dans les journaux et tableaux de bord lorsque disponibles.",
       "EmailDomainRestrictionEnabled": "N'autoriser l'inscription qu'aux domaines listés ci-dessous.",
       "EmailDomainWhitelist": "Domaines e-mail autorisés séparés par des virgules (ex. gmail.com, example.com).",
+      "EmailProvider": "Backend qui envoie les e-mails sortants. Auto utilise Resend lorsqu'une clé API est définie, sinon SMTP ; choisissez SMTP ou Resend pour en forcer un. Resend est recommandé sur les PaaS comme Railway qui bloquent le SMTP sortant.",
       "EmailVerificationEnabled": "Exiger la vérification par e-mail pour l'inscription ou la réinitialisation du mot de passe.",
       "Footer": "Texte ou HTML du pied de page affiché sur tout le site.",
       "GitHubClientId": "ID client OAuth GitHub utilisé pour la connexion.",
@@ -198,7 +313,7 @@
       "OidcTokenEndpoint": "URL de l'endpoint de jeton OIDC.",
       "OidcUserinfoEndpoint": "URL de l'endpoint userinfo OIDC.",
       "OidcWellKnown": "URL well-known OIDC (ex. https://issuer/.well-known/openid-configuration).",
-      "PasswordLoginEnabled": "Autoriser la connexion par e-mail et mot de passe. Désactivez pour imposer OAuth ou d'autres fournisseurs.",
+      "PasswordLoginEnabled": "Autoriser la connexion par mot de passe des comptes non-root. Sinon, ces comptes doivent utiliser un autre mode de connexion. La récupération root par mot de passe reste disponible et exige toujours le TOTP lorsqu’il est configuré.",
       "PasswordRegisterEnabled": "Autoriser les nouvelles inscriptions par e-mail/mot de passe.",
       "PreConsumedQuota": "Quota réservé au lancement de la requête pour éviter les abus. La partie non utilisée est restituée après facturation.",
       "QuotaForInvitee": "Récompense de quota accordée à l'invité une fois inscrit.",
@@ -207,18 +322,20 @@
       "QuotaPerUnit": "Ratio de conversion pour l'affichage en devise. Valeur plus élevée = plus de quota par dollar.",
       "QuotaRemindThreshold": "Seuil de rappel lorsque le quota restant est inférieur à la valeur indiquée.",
       "RegisterEnabled": "Interrupteur principal des inscriptions utilisateur. Désactivez pour bloquer les nouveaux comptes.",
+      "ResendAPIKey": "Clé API Resend (commence par re_). Utilisée lorsque le backend e-mail est Resend, ou Auto avec une clé définie. Stockée en toute sécurité et jamais affichée ; utilisez Effacer pour supprimer une clé enregistrée.",
       "RetryTimes": "Nombre de tentatives automatiques pour les erreurs amont transitoires.",
-      "SMTPAccount": "Nom d'utilisateur ou adresse e-mail SMTP utilisé pour l'authentification.",
-      "SMTPFrom": "Adresse d'expéditeur utilisée pour les e-mails sortants.",
-      "SMTPPort": "Port du serveur SMTP (ex. 587 pour STARTTLS, 465 pour SMTPS).",
-      "SMTPServer": "Nom d'hôte du serveur SMTP pour l'envoi d'e-mails.",
-      "SMTPToken": "Mot de passe ou jeton SMTP utilisé pour s'authentifier (stocké de façon sécurisée).",
+      "SMTPAccount": "Nom d'utilisateur ou adresse e-mail SMTP utilisé pour l'authentification. Utilisé uniquement avec le backend SMTP.",
+      "SMTPFrom": "Adresse d'expéditeur utilisée pour les e-mails sortants. Avec Resend, le domaine doit être vérifié dans votre compte Resend.",
+      "SMTPPort": "Port du serveur SMTP (ex. 587 pour STARTTLS, 465 pour SMTPS). Utilisé uniquement avec le backend SMTP.",
+      "SMTPServer": "Nom d'hôte du serveur SMTP pour l'envoi d'e-mails. Utilisé uniquement avec le backend SMTP.",
+      "SMTPToken": "Mot de passe ou jeton SMTP utilisé pour s'authentifier. Utilisé uniquement avec le backend SMTP (stocké de façon sécurisée).",
       "ServerAddress": "URL publique de ce serveur (utilisée dans les liens/rappels).",
       "SystemName": "Nom d'affichage du système dans l'interface et les e-mails.",
-      "Theme": "Thème UI (default, berry, air, modern).",
+      "Theme": "Thème UI (berry, air, modern).",
       "TopUpLink": "Lien externe permettant d'acheter ou recharger du quota.",
       "TurnstileCheckEnabled": "Activer Cloudflare Turnstile sur les actions critiques (inscription/réinitialisation).",
       "TurnstileSecretKey": "Clé secrète Turnstile utilisée côté serveur (à conserver confidentielle).",
+      "BrowserSentryConfig": "Configuration publique des erreurs du navigateur : JSON contenant uniquement dsn et environment (production, staging ou development). Une configuration valide s’active automatiquement après le rechargement de la page ; laissez le champ vide pour la désactiver. Ne saisissez jamais de jetons d’authentification ni d’autres secrets.",
       "TurnstileSiteKey": "Clé site Turnstile utilisée côté frontend.",
       "WeChatAccountQRCodeImageURL": "URL de l'image du QR code du compte WeChat affiché aux utilisateurs.",
       "WeChatAuthEnabled": "Activer la connexion WeChat. Nécessite la configuration du serveur WeChat.",
@@ -226,6 +343,22 @@
       "WeChatServerToken": "Jeton de vérification pour l'intégration WeChat (stocké de façon sécurisée)."
     },
     "disabled": "Désactivé",
+    "email_provider": {
+      "auto": "Auto (Resend si une clé est définie, sinon SMTP)",
+      "resend": "Resend (API HTTP)",
+      "smtp": "SMTP"
+    },
+    "email_whitelist": {
+      "add": "Ajouter",
+      "duplicate_domain": "Le domaine \"{{domain}}\" est déjà dans la liste.",
+      "duplicate_title": "Domaine en double",
+      "empty": "Aucun domaine ajouté.",
+      "input_aria": "Nouveau domaine e-mail",
+      "invalid_domain": "\"{{domain}}\" n'est pas un domaine valide.",
+      "invalid_title": "Domaine invalide",
+      "placeholder": "ex. example.com",
+      "remove_aria": "Supprimer {{domain}}"
+    },
     "enabled": "Activé",
     "groups": {
       "authentication": {
@@ -241,8 +374,8 @@
         "title": "Canaux et fiabilité"
       },
       "email": {
-        "description": "Configurer l'envoi d'e-mails sortants.",
-        "title": "E-mail (SMTP)"
+        "description": "Configurer l'envoi d'e-mails sortants. Choisissez entre SMTP et l'API HTTP Resend.",
+        "title": "E-mail"
       },
       "links": {
         "description": "Contrôlez les liens externes exposés aux utilisateurs finaux.",
@@ -273,8 +406,17 @@
     "loading": "Chargement des options...",
     "no_description": "Aucune description disponible pour ce paramètre pour l’instant.",
     "no_options": "Aucune option disponible ou permissions insuffisantes.",
+    "oidc_discovery": {
+      "button": "Récupérer les endpoints",
+      "failed_title": "Échec de la découverte OIDC",
+      "invalid_url": "OidcWellKnown doit être une URL http(s) valide avant la découverte.",
+      "missing_endpoints": "Le document de découverte est incomplet : {{endpoints}}",
+      "success_message": "Les endpoints d'autorisation, de jeton et userinfo ont été enregistrés.",
+      "success_title": "Endpoints OIDC mis à jour"
+    },
     "option_value_aria": "Valeur de {{key}}",
     "refresh": "Actualiser",
+    "invalid_json": "JSON non valide. V\u00e9rifiez les guillemets, les virgules et les crochets et les accolades avant de sauvegarder.",
     "save": "Enregistrer",
     "save_failed": "Échec de l'enregistrement",
     "saved_message": "{{key}} mis à jour avec succès.",

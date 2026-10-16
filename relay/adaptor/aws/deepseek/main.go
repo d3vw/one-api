@@ -1,6 +1,7 @@
 package aws
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,15 +15,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/relay/adaptor/aws/internal/streamfinalizer"
-	"github.com/songquanpeng/one-api/relay/adaptor/aws/utils"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/common/tracing"
+	"github.com/Laisky/one-api/relay/adaptor/aws/internal/streamfinalizer"
+	"github.com/Laisky/one-api/relay/adaptor/aws/internal/streamusage"
+	"github.com/Laisky/one-api/relay/adaptor/aws/utils"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/adaptor/openai_compatible"
+	relaymodel "github.com/Laisky/one-api/relay/model"
 )
 
 // AwsModelIDMap provides mapping for DeepSeek models via Converse API
@@ -126,9 +129,10 @@ func Handler(c *gin.Context, awsCli *bedrockruntime.Client, modelName string) (*
 	}
 
 	// Use Converse API to get actual token counts
-	awsResp, err := awsCli.Converse(gmw.Ctx(c), converseReq)
+	utils.MarkInvocation(c)
+	awsResp, err := awsCli.Converse(gmw.Ctx(c), converseReq, utils.NoInferenceRetry)
 	if err != nil {
-		return utils.WrapErr(errors.Wrap(err, "Converse")), nil
+		return utils.InvocationError(c, errors.Wrap(err, "Converse")), nil
 	}
 
 	// Convert Converse response to custom DeepSeek format
@@ -174,9 +178,10 @@ func StreamHandler(c *gin.Context, awsCli *bedrockruntime.Client) (*relaymodel.E
 		return utils.WrapErr(errors.Wrap(err, "convert to converse request")), nil
 	}
 
-	awsResp, err := awsCli.ConverseStream(gmw.Ctx(c), converseReq)
+	utils.MarkInvocation(c)
+	awsResp, err := awsCli.ConverseStream(gmw.Ctx(c), converseReq, utils.NoInferenceRetry)
 	if err != nil {
-		return utils.WrapErr(errors.Wrap(err, "ConverseStream")), nil
+		return utils.InvocationError(c, errors.Wrap(err, "ConverseStream")), nil
 	}
 	stream := awsResp.GetStream()
 	defer stream.Close()
@@ -185,6 +190,7 @@ func StreamHandler(c *gin.Context, awsCli *bedrockruntime.Client) (*relaymodel.E
 	common.SetEventStreamHeaders(c)
 
 	var usage relaymodel.Usage
+	observer := streamusage.New(c, &usage)
 	var id string
 	finalizer := streamfinalizer.NewFinalizer(
 		c.GetString(ctxkey.RequestModel),
@@ -192,18 +198,51 @@ func StreamHandler(c *gin.Context, awsCli *bedrockruntime.Client) (*relaymodel.E
 		&usage,
 		lg,
 		func(payload []byte) bool {
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(payload)})
+			// The finalizer hands us a pre-marshaled chat-completion chunk. Unmarshal
+			// it back into the chunk object so it can be routed through the Response
+			// API rewrite bridge when one is installed (the /v1/responses chat-fallback
+			// path); without a bridge it is emitted verbatim like render.ObjectData.
+			var chunk openai.ChatCompletionsStreamResponse
+			if err := json.Unmarshal(payload, &chunk); err != nil {
+				lg.Error("error unmarshalling final stream response", zap.Error(err))
+				return false
+			}
+			if err := observer.Render(c, &chunk); err != nil {
+				lg.Error("error rendering final stream response", zap.Error(err))
+				return false
+			}
 			return true
 		},
 	)
 
-	c.Stream(func(w io.Writer) bool {
-		event, ok := <-stream.Events()
+	// Gin checks CloseNotify only between callbacks. A callback waiting for
+	// an SDK event must also select cancellation so idle providers are closed.
+	streamContext := gmw.Ctx(c)
+	clientClosed := c.Writer.CloseNotify()
+	disconnected := c.Stream(func(w io.Writer) bool {
+		var event types.ConverseStreamOutput
+		var ok bool
+		select {
+		case <-streamContext.Done():
+			observer.Fail(streamContext.Err())
+			return false
+		case <-clientClosed:
+			observer.Fail(context.Canceled)
+			return false
+		case event, ok = <-stream.Events():
+		}
 		if !ok {
+			observer.Fail(stream.Err())
+			if !observer.Complete() {
+				return false
+			}
 			if !finalizer.FinalizeOnClose() {
 				return false
 			}
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
+			// Emit terminal events: with a rewrite bridge this finalizes usage and
+			// emits Responses API completion events; otherwise it writes the
+			// chat-completions data: [DONE] sentinel.
+			openai_compatible.FinalizeStreamWithBridge(c, &usage)
 			return false
 		}
 
@@ -271,22 +310,28 @@ func StreamHandler(c *gin.Context, awsCli *bedrockruntime.Client) (*relaymodel.E
 					}
 				}
 
-				// Send the response if we have one
+				// Send the response if we have one. Route through the Response
+				// API rewrite bridge when one is installed (the /v1/responses
+				// chat-fallback path) so a streaming /v1/responses client receives
+				// Responses API events instead of raw chat-completion chunks;
+				// otherwise it is emitted verbatim exactly like render.ObjectData.
 				if response != nil {
-					jsonStr, err := json.Marshal(response)
-					if err != nil {
-						lg.Error("error marshalling stream response", zap.Error(err))
-						return true
+					if err := observer.Render(c, response); err != nil {
+						lg.Error("error rendering stream response", zap.Error(err))
+						return false
 					}
-					c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
 				}
 			}
 			return true
 
 		case *types.ConverseStreamOutputMemberMessageStop:
+			observer.RecordStop()
 			return finalizer.RecordStop(convertStopReason(string(v.Value.StopReason)))
 
 		case *types.ConverseStreamOutputMemberMetadata:
+			if !observer.RecordMetadata(v.Value.Usage) {
+				return false
+			}
 			return finalizer.RecordMetadata(v.Value.Usage)
 
 		default:
@@ -295,7 +340,7 @@ func StreamHandler(c *gin.Context, awsCli *bedrockruntime.Client) (*relaymodel.E
 		}
 	})
 
-	return nil, &usage
+	return observer.Finish(disconnected, stream.Err())
 }
 
 // convertStopReason converts DeepSeek stop reason to OpenAI format

@@ -1,9 +1,7 @@
 package ali
 
 import (
-	"bufio"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -13,13 +11,14 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/common/render"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/helper"
+	commonsse "github.com/Laisky/one-api/common/sse"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/adaptor/openai_compatible"
+	"github.com/Laisky/one-api/relay/model"
 )
 
 // https://help.aliyun.com/document_detail/613695.html?spm=a2c4g.2399480.0.0.1adb778fAdzP9w#341800c0f8w0r
@@ -145,17 +144,50 @@ func embeddingResponseAli2OpenAI(response *EmbeddingResponse) *openai.EmbeddingR
 	return &openAIEmbeddingResponse
 }
 
+// applyAliStreamUsage updates the running billing usage snapshot from a streamed
+// DashScope chunk, preserving PromptTokens as the full input count and forwarding
+// any context-cache hit count into PromptTokensDetails.CachedTokens.
+func applyAliStreamUsage(usage *model.Usage, aliUsage Usage) {
+	usage.PromptTokens = aliUsage.InputTokens
+	usage.CompletionTokens = aliUsage.OutputTokens
+	usage.TotalTokens = aliUsage.InputTokens + aliUsage.OutputTokens
+	if cached := aliCachedTokens(aliUsage); cached > 0 {
+		if usage.PromptTokensDetails == nil {
+			usage.PromptTokensDetails = &model.UsagePromptTokensDetails{}
+		}
+		usage.PromptTokensDetails.CachedTokens = cached
+	}
+}
+
+// aliCachedTokens returns the number of input tokens served from DashScope's
+// context cache. DashScope text models report this under
+// usage.prompt_tokens_details.cached_tokens, while the multimodal (qwen-vl)
+// shape reports it as a top-level usage.cached_tokens. The cached count is part
+// of InputTokens (not a separate bucket), so PromptTokens stays the full input.
+func aliCachedTokens(usage Usage) int {
+	if usage.PromptTokensDetails != nil && usage.PromptTokensDetails.CachedTokens > 0 {
+		return usage.PromptTokensDetails.CachedTokens
+	}
+	return usage.CachedTokens
+}
+
 func responseAli2OpenAI(response *ChatResponse) *openai.TextResponse {
+	usage := model.Usage{
+		PromptTokens:     response.Usage.InputTokens,
+		CompletionTokens: response.Usage.OutputTokens,
+		TotalTokens:      response.Usage.InputTokens + response.Usage.OutputTokens,
+	}
+	if cached := aliCachedTokens(response.Usage); cached > 0 {
+		usage.PromptTokensDetails = &model.UsagePromptTokensDetails{
+			CachedTokens: cached,
+		}
+	}
 	fullTextResponse := openai.TextResponse{
 		Id:      response.RequestId,
 		Object:  "chat.completion",
 		Created: helper.GetTimestamp(),
 		Choices: response.Output.Choices,
-		Usage: model.Usage{
-			PromptTokens:     response.Usage.InputTokens,
-			CompletionTokens: response.Usage.OutputTokens,
-			TotalTokens:      response.Usage.InputTokens + response.Usage.OutputTokens,
-		},
+		Usage:   usage,
 	}
 	return &fullTextResponse
 }
@@ -184,55 +216,71 @@ func streamResponseAli2OpenAI(aliResponse *ChatResponse) *openai.ChatCompletions
 func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusCode, *model.Usage) {
 	var usage model.Usage
 	lg := gmw.GetLogger(c)
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
-		if atEOF && len(data) == 0 {
-			return 0, nil, nil
-		}
-		if i := strings.Index(string(data), "\n"); i >= 0 {
-			return i + 1, data[0:i], nil
-		}
-		if atEOF {
-			return len(data), data, nil
-		}
-		return 0, nil, nil
-	})
+	lineReader := commonsse.NewLineReader(resp.Body, commonsse.DefaultLineBufferSize)
 
 	common.SetEventStreamHeaders(c)
 
-	for scanner.Scan() {
-		data := scanner.Text()
+	var streamErr error
+	for {
+		line, err := lineReader.Next()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+
+			streamErr = err
+			break
+		}
+
+		if line.Oversized {
+			var aliResponse ChatResponse
+			if err := json.NewDecoder(line.Large).Decode(&aliResponse); err != nil {
+				lg.Error("error unmarshalling oversized stream response", zap.Error(err))
+				continue
+			}
+			if aliResponse.Usage.OutputTokens != 0 {
+				applyAliStreamUsage(&usage, aliResponse.Usage)
+			}
+			response := streamResponseAli2OpenAI(&aliResponse)
+			if response == nil {
+				continue
+			}
+			if err := openai_compatible.RenderStreamChunkWithBridge(c, response); err != nil {
+				lg.Error("error rendering response: ", zap.Error(err))
+			}
+			continue
+		}
+
+		data := line.Text()
 		if len(data) < 5 || data[:5] != "data:" {
 			continue
 		}
 		data = data[5:]
 
 		var aliResponse ChatResponse
-		err := json.Unmarshal([]byte(data), &aliResponse)
+		err = json.Unmarshal([]byte(data), &aliResponse)
 		if err != nil {
 			lg.Error("error unmarshalling stream response: ", zap.Error(err))
 			continue
 		}
 		if aliResponse.Usage.OutputTokens != 0 {
-			usage.PromptTokens = aliResponse.Usage.InputTokens
-			usage.CompletionTokens = aliResponse.Usage.OutputTokens
-			usage.TotalTokens = aliResponse.Usage.InputTokens + aliResponse.Usage.OutputTokens
+			applyAliStreamUsage(&usage, aliResponse.Usage)
 		}
 		response := streamResponseAli2OpenAI(&aliResponse)
 		if response == nil {
 			continue
 		}
-		err = render.ObjectData(c, response)
+		err = openai_compatible.RenderStreamChunkWithBridge(c, response)
 		if err != nil {
 			lg.Error("error rendering response: ", zap.Error(err))
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		lg.Error("error reading stream: ", zap.Error(err))
+	if streamErr != nil {
+		lg.Error("error reading stream: ", zap.Error(streamErr))
 	}
 
-	render.Done(c)
+	openai_compatible.FinalizeStreamWithBridge(c, &usage)
 
 	err := resp.Body.Close()
 	if err != nil {
@@ -252,7 +300,10 @@ func Handler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusCode, *
 	if err != nil {
 		return openai.ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), nil
 	}
-	lg.Debug(fmt.Sprintf("response body: %s\n", responseBody))
+	lg.Debug("received Ali upstream response",
+		zap.Int("status_code", resp.StatusCode),
+		zap.Int("response_bytes", len(responseBody)),
+	)
 	err = json.Unmarshal(responseBody, &aliResponse)
 	if err != nil {
 		return openai.ErrorWrapper(err, "unmarshal_response_body_failed", http.StatusInternalServerError), nil

@@ -24,6 +24,7 @@
     - [Caching Strategy](#caching-strategy)
       - [Key Files](#key-files-2)
   - [Pricing System](#pricing-system)
+    - [Built-in Tool Alias Normalization (Anthropic Tool Search)](#built-in-tool-alias-normalization-anthropic-tool-search)
     - [Pricing Hierarchy](#pricing-hierarchy)
     - [Pricing Constants](#pricing-constants)
     - [Model Pricing Structure](#model-pricing-structure)
@@ -324,7 +325,7 @@ All adapters now follow the same four-layer pricing system and fallback logic, w
 **✅ Adapters with Native Pricing (25+ total)**:
 
 - **OpenAI**: 84 models with comprehensive GPT pricing
-- **Anthropic**: 15 models with Claude pricing
+- **Anthropic**: 28 models with Claude pricing
 - **Zhipu**: 23 models with GLM pricing
 - **Ali (Alibaba)**: 89 models with Qwen and other models
 - **Baidu**: 16 models with ERNIE pricing
@@ -333,7 +334,7 @@ All adapters now follow the same four-layer pricing system and fallback logic, w
 - **Xunfei**: 6 models with Spark pricing
 - **VertexAI**: 34 models with Google Cloud pricing
 - **DeepSeek**: 2 models with DeepSeek pricing
-- **Groq**: 20+ models with Groq pricing
+- **Groq**: 15 current production/preview models plus 2 retired compatibility entries with Groq metadata
 - **Mistral**: 10+ models with Mistral pricing
 - **Moonshot**: 3 models with Moonshot pricing
 - **Cohere**: 12 models with Command pricing
@@ -349,7 +350,7 @@ All adapters now follow the same four-layer pricing system and fallback logic, w
 - **Baichuan**: 2 models with Baichuan pricing
 - **TogetherAI**: 40+ models with Together AI pricing
 - **SiliconFlow**: 30+ models with SiliconFlow pricing
-- **XAI**: 2 models with Grok pricing
+- **XAI**: current Grok text, image, and video catalog with context-tier pricing
 
 **❌ Adapters Using DefaultPricingMethods (3 remaining)**:
 
@@ -429,6 +430,24 @@ graph LR
 
 ## Pricing System
 
+### Built-in Tool Alias Normalization (Anthropic Tool Search)
+
+Built-in tool charging and allowlist checks use canonical tool names (`relay/tooling`):
+
+- Anthropic dated server tools map to their capability: `web_search_YYYYMMDD` -> `web_search`,
+  `web_fetch_YYYYMMDD` -> `web_fetch`, `code_execution_YYYYMMDD` -> `code_execution`;
+  `mcp_servers` / `mcp_toolset` -> `mcp_connector`.
+- Tool Search (`tool_search_tool_regex`, `tool_search_tool_bm25` and versioned variants such as
+  `tool_search_tool_regex_20251119`) maps to the distinct `tool_search` capability. Anthropic does not
+  meter it, so it is admitted at a zero tariff and is never billed as `web_search`.
+
+The Claude Messages route applies the same policy as Chat/Responses before reservation and dispatch
+(`relay/controller/claude_messages_tool_policy.go`): every provider-executed capability must be
+whitelisted and priced for the channel, unknown typed tools fail closed, and caller/client tools pass.
+Paid tools reserve `max_uses` (default bound 10) x per-call price; native `usage.server_tool_use`
+receipts (cumulative, merged by maximum) or, when absent, observed `server_tool_use` blocks are billed
+once through `tooling.ApplyBuiltinToolCharges`.
+
 ### Pricing Hierarchy
 
 The system uses a **comprehensive four-layer pricing hierarchy** to handle custom channels and unknown models:
@@ -467,6 +486,19 @@ type ModelConfig struct {
     Video             *VideoPricingConfig  `json:"video,omitempty"`
     Audio             *AudioPricingConfig  `json:"audio,omitempty"`
     Image             *ImagePricingConfig  `json:"image,omitempty"`
+    Embedding         *EmbeddingPricingConfig `json:"embedding,omitempty"`
+    ContextLength     int32                `json:"context_length,omitempty"`
+    MaxOutputTokens   int32                `json:"max_output_tokens,omitempty"`
+    InputModalities   []string             `json:"input_modalities,omitempty"`
+    OutputModalities  []string             `json:"output_modalities,omitempty"`
+    SupportedFeatures []string             `json:"supported_features,omitempty"`
+    SupportedSamplingParameters []string   `json:"supported_sampling_parameters,omitempty"`
+    SupportedReasoningEfforts []string     `json:"supported_reasoning_efforts,omitempty"`
+    DefaultReasoningEffort    string       `json:"default_reasoning_effort,omitempty"`
+    MaxReasoningTokens        int32        `json:"max_reasoning_tokens,omitempty"`
+    Quantization     string                `json:"quantization,omitempty"`
+    HuggingFaceID    string                `json:"hugging_face_id,omitempty"`
+    Description      string                `json:"description,omitempty"`
 }
 
 type ModelRatioTier struct {
@@ -476,19 +508,24 @@ type ModelRatioTier struct {
     CacheWrite5mRatio float64 `json:"cache_write_5m_ratio,omitempty"`
     CacheWrite1hRatio float64 `json:"cache_write_1h_ratio,omitempty"`
     InputTokenThreshold int  `json:"input_token_threshold"`
+    OutputTokenThreshold int `json:"output_token_threshold,omitempty"`
 }
 ```
 
-- **Tiered pricing**: Adapters can attach sorted `tiers` to alter input, completion, and cache-write prices once a request crosses a token threshold. `pricing.ResolveEffectivePricing()` applies these tiers at runtime and records which threshold was selected for observability.
+- **Tiered pricing**: Adapters can attach sorted `tiers` to alter input, completion, and cache-write prices once a request crosses input and optional output token thresholds. `pricing.ResolveEffectivePricingForUsage()` applies both dimensions at runtime and records which thresholds were selected for observability.
 - **Cache-aware pricing**: `CachedInputRatio`, `CacheWrite5mRatio`, and `CacheWrite1hRatio` let adapters express Anthropic-style prompt caching economics. Negative values mark a bucket as free; zero means “inherit the base ratio.”
+- **Time-of-day pricing**: `time_windows` attach ordered wall-clock overlays to a model config. The resolver selects the first window matching `meta.StartTime`, deep-merges its sparse pricing overlay, clears `TimeWindows`, and then applies tiers. Windows use explicit IANA timezones, support daylight-saving changes through local wall-clock conversion, midnight-crossing ranges, optional weekday filters, and optional local-date bounds.
 - **Max token policy**: `MaxTokens` carries per-model token ceilings so controllers can clamp `max_tokens` before dispatching upstream.
 - **Multimedia metadata**: `Video`, `Audio`, and `Image` pointers hold secondary pricing dimensions (per-second, per-minute, or per-image tables) alongside text token billing. These blobs travel through the three-layer resolver so channel overrides, adapter defaults, and global fallbacks stay consistent across media types.
+- **Capability metadata**: `ContextLength`, `MaxOutputTokens`, `InputModalities`, `OutputModalities`, `SupportedFeatures`, `SupportedSamplingParameters`, `Quantization`, and `HuggingFaceID` describe the model surface so adaptors, request transformers, and the admin UI can advertise what each model actually accepts.
+- **Reasoning metadata**: `SupportedReasoningEfforts` enumerates the discrete `reasoning_effort` levels a model accepts (subset of `minimal`/`low`/`medium`/`high`). `DefaultReasoningEffort` is the level applied when callers omit one. `MaxReasoningTokens` caps providers that use a budget instead of a level (Anthropic `thinking.budget_tokens`, Gemini `thinkingBudget`). Reasoning-aware request transformers read these fields data-first, falling back to model-name heuristics only when the config is empty.
 
 `VideoPricingConfig`, `AudioPricingConfig`, and `ImagePricingConfig` define the knobs administrators see in the UI: duration-based USD prices, prompt-to-token conversion ratios, render-based size/quality multipliers, and min/max batch sizes. Channel overrides merge on top of adapter defaults, and unresolved fields inherit from the previous layer to avoid surprises.
 
 #### Tier Resolution Engine
 
 - `pricing.ResolveEffectivePricing(modelName, inputTokens, adaptor)` collapses the base config plus tier overrides into an `EffectivePricing` struct before quotas are debited.
+- `pricing.ApplyTimeWindow(config, at)` applies request-start pricing windows before tier resolution. Billing paths pass the request start time; read-only model display previews pass display time.
 - Tier thresholds are inclusive (>=) and the resolver tracks the winning threshold for observability and debugging.
 - Optional tier fields inherit from the previous layer unless explicitly overridden, so you only configure what changes at that scale break.
 - If no adapter pricing exists, the resolver falls back to adapter-provided defaults (`GetModelRatio()` / `GetCompletionRatio()`) and, failing that, the final USD-per-million default.
@@ -638,7 +675,9 @@ To prevent lost billing in early client disconnect scenarios, controllers now re
 Flow:
 
 1. After `DoRequest` succeeds, write a provisional `UserRequestCost` for the `request_id` using the estimated pre-consumed quota (prompt tokens + max output tokens × pricing), even if physical pre-consume is skipped for trusted users/tokens.
-2. If upstream responds with a non-success HTTP status, refund pre-consumed quota (if any) and set the provisional `UserRequestCost` to `0`.
+2. If upstream responds with a non-success HTTP status, apply conservative reconciliation:
+   - if the request was not forwarded upstream, refund pre-consumed quota and set provisional `UserRequestCost` to `0`;
+   - if the request may already have reached upstream, skip refund to avoid underbilling and rely on post-consume/provisional reconciliation.
 3. When usage arrives, compute the final quota using the detailed pricing formula and reconcile the record by overwriting the provisional value. Token/user/channel updates use the delta between pre- and post-consumption.
 
 Controllers:
@@ -672,7 +711,7 @@ Base formula (no caching):
 quota = (prompt_tokens + completion_tokens * completion_ratio) * model_ratio * group_ratio
 ```
 
-Claude prompt caching extends billing with cache-read and cache-write costs. We split prompt tokens into: normal input, cached-read input, and cache-write input (5m and 1h). Completion tokens may also be cached by some providers.
+Claude prompt caching extends billing with cache-read and cache-write costs. We split prompt tokens into: normal input, cached-read input, and cache-write input (5m and 1h). Completion tokens are always billed at the output price.
 
 ```
 normal_input = prompt_tokens - cached_read - cache_write_5m - cache_write_1h
@@ -680,8 +719,7 @@ normal_input = prompt_tokens - cached_read - cache_write_5m - cache_write_1h
 quota =
     normal_input        * input_price
 + cached_read         * cached_input_price
-+ noncached_completion* output_price
-    # Note: we do not bill cached completion tokens. Providers do not return cached completion metrics and there is no CachedOutputRatio.
++ completion_tokens   * output_price
 + cache_write_5m      * write5m_price
 + cache_write_1h      * write1h_price
 
@@ -689,7 +727,6 @@ where:
     input_price           = model_ratio * group_ratio
     output_price          = model_ratio * completion_ratio * group_ratio
     cached_input_price    = (CachedInputRatio if >0 else input_price) or 0 if <0
-    # No cached output price; completions are always billed at output_price
     write5m_price         = (CacheWrite5mRatio if >0 else input_price) or 0 if <0
     write1h_price         = (CacheWrite1hRatio if >0 else input_price) or 0 if <0
 ```
@@ -744,7 +781,8 @@ The billing system now implements a universal, robust two-step billing process f
 
 **5. Logging and Quota Management:**
 
-- All quota operations (pre-consume, post-consume, refund) are logged with clear context, and quota is always refunded if the request fails.
+- All quota operations (pre-consume, post-consume, refund/skip-refund) are logged with clear context.
+- Refund behavior follows no-underbilling priority: once a request may have been forwarded upstream, refund is skipped on ambiguous failures to prevent leakage (overcharge risk is accepted and can be reconciled later).
 
 **6. Example (gpt-image-1 / gpt-image-1-mini):**
 
@@ -954,7 +992,7 @@ GET /api/channel/default-pricing?type=:channelType
 
 **Frontend:**
 
-- The logs table displays these cached token fields as tooltips in the Prompt/Completion columns for each log entry.
+- The logs table displays `cached_prompt_tokens` as a tooltip in the Prompt column for each log entry.
 
 ## Testing & Race Condition Policy (2025-08)
 
@@ -1013,7 +1051,7 @@ graph TD
 ```go
 // Each adapter implements comprehensive pricing
 func (a *Adaptor) GetDefaultModelPricing() map[string]adaptor.ModelConfig {
-    const MilliTokensUsd = 0.000001
+    const MilliTokensUsd = 0.5 // QuotaPerUsd / 1M = 500000 / 1000000
 
     return map[string]adaptor.ModelConfig{
         "model-name": {
@@ -1115,7 +1153,7 @@ func (a *Adaptor) GetDefaultModelPricing() map[string]adaptor.ModelConfig {
 - `relay/adaptor/vertexai/adaptor.go` - 34 Google Cloud VertexAI models
 - `relay/adaptor/zhipu/constants.go` - 23 Zhipu GLM models
 - `relay/adaptor/deepseek/constants.go` - 2 DeepSeek models
-- `relay/adaptor/groq/constants.go` - 20+ Groq models
+- `relay/adaptor/groq/constants.go` - current Groq production/preview models plus retired compatibility entries
 - `relay/adaptor/mistral/constants.go` - 10+ Mistral models
 - `relay/adaptor/moonshot/constants.go` - 3 Moonshot models
 - `relay/adaptor/cohere/constant.go` - 12 Cohere Command models
@@ -1131,7 +1169,7 @@ func (a *Adaptor) GetDefaultModelPricing() map[string]adaptor.ModelConfig {
 - `relay/adaptor/baichuan/constants.go` - 2 Baichuan models
 - `relay/adaptor/togetherai/constants.go` - 40+ TogetherAI models
 - `relay/adaptor/siliconflow/constants.go` - 30+ SiliconFlow models
-- `relay/adaptor/xai/constants.go` - 2 XAI Grok models
+- `relay/adaptor/xai/constants.go` - current XAI/Grok text, image, and video catalog
 
 ### Global Pricing Enhancement and Clean Architecture
 
@@ -1243,13 +1281,13 @@ func GetModelRatioWithThreeLayers(modelName string, channelOverrides map[string]
     }
 
     // Layer 3: Global model pricing (merged from selected adapters)
-    globalRatio := GetGlobalModelRatio(modelName)
-    if globalRatio > 0 {
-        return globalRatio
+    // Respect explicit zero pricing by checking existence, not value.
+    if ratio, exists := GetGlobalModelRatio(modelName); exists {
+        return ratio
     }
 
     // Layer 4: Final fallback - reasonable default
-    return 2.5 * 0.000001 // 2.5 USD per million tokens
+    return 2.5 * billingratio.MilliTokensUsd // 2.5 USD per million tokens in internal quota units
 }
 ```
 

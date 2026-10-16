@@ -51,7 +51,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/songquanpeng/one-api/common/env"
+	"github.com/Laisky/one-api/common/env"
 )
 
 // =============================================================================
@@ -160,12 +160,44 @@ var (
 	CookieMaxAgeHours = env.Int("COOKIE_MAXAGE_HOURS", 168)
 
 	// EnableCookieSecure forces the browser to send session cookies only over
-	// HTTPS when set to true. Enable this in production with HTTPS termination.
+	// HTTPS. Defaults to `true` because that is what production deployments
+	// must use — without it, Safari/iOS Chrome may evict the cookie under ITP
+	// while `localStorage` survives, producing repeated logout/redirect cycles
+	// on mobile even when the site is served over HTTPS.
+	//
+	// Local HTTP development should explicitly set ENABLE_COOKIE_SECURE=false.
+	// Tying the flag to DEBUG was considered and rejected: operators sometimes
+	// enable DEBUG in production for log verbosity during incident response,
+	// and the cookie posture must not change in that case.
 	//
 	// Environment variable: ENABLE_COOKIE_SECURE
-	// Default: false
+	// Default: true
 	// Allowed values: true, false
-	EnableCookieSecure = env.Bool("ENABLE_COOKIE_SECURE", false)
+	EnableCookieSecure = env.Bool("ENABLE_COOKIE_SECURE", true)
+)
+
+// =============================================================================
+// WEBAUTHN / PASSKEY CONFIGURATION
+// =============================================================================
+// Settings for WebAuthn (Passkey) authentication.  The Relying Party (RP)
+// values must match the domain that serves the login page.
+
+var (
+	// WebAuthnRPID is the Relying Party Identifier, typically the domain
+	// name without port (e.g. "example.com").  When empty the RP ID is
+	// derived from ServerAddress at runtime.
+	//
+	// Environment variable: WEBAUTHN_RP_ID
+	// Default: "" (derived from ServerAddress)
+	WebAuthnRPID = strings.TrimSpace(env.String("WEBAUTHN_RP_ID", ""))
+
+	// WebAuthnRPOrigins lists the allowed origins for WebAuthn ceremonies,
+	// comma-separated (e.g. "https://example.com,https://www.example.com").
+	// When empty the origin is derived from ServerAddress at runtime.
+	//
+	// Environment variable: WEBAUTHN_RP_ORIGINS
+	// Default: "" (derived from ServerAddress)
+	WebAuthnRPOrigins = strings.TrimSpace(env.String("WEBAUTHN_RP_ORIGINS", ""))
 )
 
 // =============================================================================
@@ -198,23 +230,27 @@ var (
 	// during concurrent access. Higher values reduce lock errors but increase latency.
 	//
 	// Environment variable: SQLITE_BUSY_TIMEOUT
-	// Default: 3000 (3 seconds)
+	// Default: 10000 (10 seconds) — long enough to absorb write bursts without
+	// surfacing transient lock errors; pairs with WAL journaling and the
+	// sqlite_retry helper for production-grade resilience.
 	// Unit: milliseconds
-	SQLiteBusyTimeout = env.Int("SQLITE_BUSY_TIMEOUT", 3000)
+	SQLiteBusyTimeout = env.Int("SQLITE_BUSY_TIMEOUT", 10000)
 
 	// SQLMaxIdleConns controls the primary database pool's idle connection count.
-	// Set based on expected concurrent connections and database server capacity.
+	// The default targets one instance serving about 100 requests per second
+	// while limiting the memory retained by idle database backends.
 	//
 	// Environment variable: SQL_MAX_IDLE_CONNS
-	// Default: 200
-	SQLMaxIdleConns = env.Int("SQL_MAX_IDLE_CONNS", 200)
+	// Default: 10
+	SQLMaxIdleConns = env.Int("SQL_MAX_IDLE_CONNS", defaultSQLMaxIdleConns)
 
 	// SQLMaxOpenConns controls the primary database pool's maximum open connections.
-	// Limit this based on database server connection limits.
+	// The default provides burst headroom for short database operations without
+	// allowing one pool to consume a typical PostgreSQL server's entire capacity.
 	//
 	// Environment variable: SQL_MAX_OPEN_CONNS
-	// Default: 2000
-	SQLMaxOpenConns = env.Int("SQL_MAX_OPEN_CONNS", 2000)
+	// Default: 50
+	SQLMaxOpenConns = env.Int("SQL_MAX_OPEN_CONNS", defaultSQLMaxOpenConns)
 
 	// SQLMaxLifetimeSeconds sets how long database connections live before being
 	// recycled. Helps balance connection freshness with connection setup overhead.
@@ -222,7 +258,7 @@ var (
 	// Environment variable: SQL_MAX_LIFETIME
 	// Default: 300 (5 minutes)
 	// Unit: seconds
-	SQLMaxLifetimeSeconds = env.Int("SQL_MAX_LIFETIME", 300)
+	SQLMaxLifetimeSeconds = env.Int("SQL_MAX_LIFETIME", defaultSQLMaxLifetimeSeconds)
 
 	// LogSQLDSN overrides the DSN used for the logging database.
 	// Useful for separating high-volume logging writes from transactional data.
@@ -328,6 +364,137 @@ var (
 )
 
 // =============================================================================
+// RESPONSE STATE (STATEFUL RESPONSES)
+// =============================================================================
+// Settings for the gateway-owned Responses state layer, which virtualizes
+// response/conversation IDs, hydrates previous_response_id / conversation
+// selectors before conversion, and stores an encrypted lossless item ledger.
+// The feature is OFF by default and refuses to enable without a healthy Redis
+// backend and a stable, explicitly configured encryption key. When disabled,
+// one-api behaves exactly as before (proposal row O01).
+
+var (
+	// ResponseStateEnabled turns on the gateway state layer. It is validated at
+	// startup and forced back off when Redis is unavailable or no stable
+	// encryption key is configured.
+	//
+	// When RESPONSE_STATE_ENABLED is not set explicitly, the state layer
+	// auto-enables at startup once both prerequisites are present: a stable
+	// RESPONSE_STATE_ENCRYPTION_KEYS and a healthy Redis. Setting the variable
+	// explicitly (true or false) always overrides that default. Either way, one
+	// INFO line at startup reports the resolved state and the reason.
+	//
+	// Environment variable: RESPONSE_STATE_ENABLED
+	// Default: false, or true when Redis + RESPONSE_STATE_ENCRYPTION_KEYS are set
+	ResponseStateEnabled = env.Bool("RESPONSE_STATE_ENABLED", false)
+
+	// ResponseStateShadow computes hydration/portability without altering the
+	// upstream payload or routing, emitting mismatch metrics only (row O02).
+	//
+	// Environment variable: RESPONSE_STATE_SHADOW
+	// Default: false
+	ResponseStateShadow = env.Bool("RESPONSE_STATE_SHADOW", false)
+
+	// ResponseStateAllowlist restricts gateway state behavior to a comma-separated
+	// set of user IDs, token IDs, or channel IDs (row O03). Empty means all when
+	// the feature is enabled.
+	//
+	// Environment variable: RESPONSE_STATE_ALLOWLIST
+	// Default: "" (all)
+	ResponseStateAllowlist = strings.TrimSpace(env.String("RESPONSE_STATE_ALLOWLIST", ""))
+
+	// ResponseStateLegacyPassthrough is retained for configuration compatibility.
+	// It never bypasses owner-scoped lookup: unknown IDs are not forwarded, and
+	// unavailable ownership storage causes object operations to fail closed.
+	//
+	// Environment variable: RESPONSE_STATE_LEGACY_PASSTHROUGH
+	// Default: false
+	ResponseStateLegacyPassthrough = env.Bool("RESPONSE_STATE_LEGACY_PASSTHROUGH", false)
+
+	// ResponseStateEncryptionKeys carries the versioned AES-256 keys used to
+	// encrypt state payloads before Redis storage, newest first, as
+	// "<version>:<base64-key>" entries separated by commas or whitespace.
+	//
+	// When this is empty but SESSION_SECRET was set EXPLICITLY by the operator
+	// (SessionSecretEnvValue), the encryption key is derived from SESSION_SECRET
+	// instead. This is safe only because an explicitly configured SESSION_SECRET is
+	// stable across restarts; an AUTO-GENERATED per-boot SESSION_SECRET is never
+	// used, because it would orphan durable ciphertext after a restart (Section 5.4).
+	//
+	// Environment variable: RESPONSE_STATE_ENCRYPTION_KEYS
+	// Default: "" (falls back to an explicit SESSION_SECRET; else feature cannot enable)
+	ResponseStateEncryptionKeys = strings.TrimSpace(env.String("RESPONSE_STATE_ENCRYPTION_KEYS", ""))
+
+	// State limit knobs (rows L01-L05). A non-positive value disables that bound.
+	ResponseStateMaxChainDepth     = env.Int("RESPONSE_STATE_MAX_CHAIN_DEPTH", 64)
+	ResponseStateMaxItemCount      = env.Int("RESPONSE_STATE_MAX_ITEM_COUNT", 2048)
+	ResponseStateMaxRecordBytes    = env.Int("RESPONSE_STATE_MAX_RECORD_BYTES", 8<<20)
+	ResponseStateMaxHydratedBytes  = env.Int("RESPONSE_STATE_MAX_HYDRATED_BYTES", 32<<20)
+	ResponseStateMaxHydratedTokens = env.Int("RESPONSE_STATE_MAX_HYDRATED_TOKENS", 1_000_000)
+
+	// ResponseStateResponseTTLDays is the default lifetime of a stored response
+	// node. Conversations do not inherit this TTL (rows S02, S03).
+	//
+	// Environment variable: RESPONSE_STATE_RESPONSE_TTL_DAYS
+	// Default: 30
+	ResponseStateResponseTTLDays = env.Int("RESPONSE_STATE_RESPONSE_TTL_DAYS", 30)
+
+	// Per-user aggregate governance caps (rows L06-L10). They bound the state a
+	// single authenticated user can accumulate so an abusive token cannot grow
+	// gateway state without bound (the state Redis runs `noeviction`, so these
+	// caps and TTLs are the operative bound). A non-positive value disables that
+	// particular cap. When the feature is disabled the caps are inert (row L05).
+
+	// ResponseStateMaxResponsesPerUser bounds the number of stored response
+	// records one user may retain. On overflow the user's OLDEST records are
+	// pruned first (TTL+LRU); an evicted parent then degrades to the standard
+	// previous_response_not_found contract (row L06). 0 disables the cap.
+	//
+	// Environment variable: RESPONSE_STATE_MAX_RESPONSES_PER_USER
+	// Default: 20000
+	ResponseStateMaxResponsesPerUser = env.Int("RESPONSE_STATE_MAX_RESPONSES_PER_USER", 20000)
+
+	// ResponseStateMaxConversationsPerUser bounds the number of active
+	// conversations one user may hold. Creating beyond the cap fails with
+	// state_limit_exceeded (413); existing conversations are unaffected. Silent
+	// conversation eviction is forbidden — it corrupts continuation semantics
+	// (row L07). 0 disables the cap.
+	//
+	// Environment variable: RESPONSE_STATE_MAX_CONVERSATIONS_PER_USER
+	// Default: 2000
+	ResponseStateMaxConversationsPerUser = env.Int("RESPONSE_STATE_MAX_CONVERSATIONS_PER_USER", 2000)
+
+	// ResponseStateConversationIdleTTLDays is the idle time-to-live for a
+	// conversation. Expiration is SLIDING: every read or append refreshes it, so
+	// only an abandoned conversation expires. The next access to an expired
+	// conversation returns conversation_not_found (row L08). 0 retains a
+	// conversation until explicit deletion (today's S03 default).
+	//
+	// Environment variable: RESPONSE_STATE_CONVERSATION_IDLE_TTL_DAYS
+	// Default: 0 (retain until explicit deletion)
+	ResponseStateConversationIdleTTLDays = env.Int("RESPONSE_STATE_CONVERSATION_IDLE_TTL_DAYS", 0)
+)
+
+var (
+	// ConversationRateLimitNum bounds how many gateway Conversations API calls a
+	// single authenticated token may make within ConversationRateLimitDuration.
+	// Conversation CRUD is a quota-free store-write path, so it must be throttled
+	// before any store write to prevent a cheap unbounded-growth denial of
+	// service (row L09). A non-positive value disables the limit.
+	//
+	// Environment variable: CONVERSATION_RATE_LIMIT
+	// Default: 240
+	ConversationRateLimitNum = env.Int("CONVERSATION_RATE_LIMIT", 240)
+
+	// ConversationRateLimitDuration is the Conversations API rate-limit window in
+	// seconds.
+	//
+	// Environment variable: CONVERSATION_RATE_LIMIT_DURATION
+	// Default: 60
+	ConversationRateLimitDuration = int64(env.Int("CONVERSATION_RATE_LIMIT_DURATION", 60))
+)
+
+// =============================================================================
 // CHANNEL MANAGEMENT
 // =============================================================================
 // Settings for managing upstream provider channels, including suspension
@@ -385,15 +552,20 @@ var (
 		return v
 	}()
 
-	// ChannelDisableThreshold defines the failure ratio that triggers automatic
-	// channel disablement when AutomaticDisableChannelEnabled is true.
+	// ChannelDisableThreshold is the channel-test RESPONSE TIME limit, in seconds.
+	// A channel whose health check takes longer than this is disabled even when the
+	// probe itself succeeded (see controller.testChannels). It is NOT a failure
+	// ratio: the failure-rate mechanism is MetricSuccessRateThreshold, consumed by
+	// monitor/metric.go. A value of 0 disables the latency check entirely.
 	//
 	// Runtime variable (set via admin UI)
-	// Default: 5.0 (500% - effectively disabled by default)
+	// Default: 5.0 seconds
 	ChannelDisableThreshold = 5.0
 
-	// AutomaticDisableChannelEnabled enables automatic channel disabling when
-	// failure rate exceeds ChannelDisableThreshold.
+	// AutomaticDisableChannelEnabled enables automatic channel disabling when a
+	// health check fails with a credential, quota or permission error, when the
+	// upstream cannot be reached, or when it exceeds ChannelDisableThreshold.
+	// Channels skipped by the health check are never auto-disabled.
 	//
 	// Runtime variable (set via admin UI)
 	// Default: false
@@ -410,9 +582,9 @@ var (
 	// the database. Set to 0 to disable automatic syncing.
 	//
 	// Environment variable: SYNC_FREQUENCY
-	// Default: 600 (10 minutes)
+	// Default: 120 (2 minutes)
 	// Unit: seconds
-	SyncFrequency = env.Int("SYNC_FREQUENCY", 10*60)
+	SyncFrequency = env.Int("SYNC_FREQUENCY", 2*60)
 )
 
 // =============================================================================
@@ -423,6 +595,17 @@ var (
 // Rate limits use sliding window counters in Redis (or memory if Redis unavailable).
 
 var (
+	// RateLimitDisabled turns off ALL rate limiting (global web/API/relay,
+	// critical, upload/download, per-channel, low-balance relay, and TOTP) when
+	// RATE_LIMIT_DISABLED=true. This is a behavioral toggle intended for local
+	// development and tests; it is deliberately independent of DEBUG so that
+	// DEBUG only affects logging and never changes runtime behavior.
+	//
+	// Environment variable: RATE_LIMIT_DISABLED
+	// Default: false
+	// WARNING: never enable in production; it removes all abuse protection.
+	RateLimitDisabled = env.Bool("RATE_LIMIT_DISABLED", false)
+
 	// GlobalApiRateLimitNum bounds the number of REST API requests per IP
 	// within the GlobalApiRateLimitDuration window.
 	//
@@ -463,6 +646,37 @@ var (
 	// Unit: seconds
 	GlobalRelayRateLimitDuration int64 = 3 * 60
 
+	// LowBalanceThreshold is the account balance, in USD, below which a stricter
+	// relay rate limit is applied. It targets free users who never top up but keep
+	// hammering free models. Users whose balance is at or above this value keep the
+	// standard GlobalRelayRateLimitNum limit.
+	//
+	// Environment variable: LOW_BALANCE_RATE_LIMIT_THRESHOLD
+	// Default: 0.5 (USD)
+	LowBalanceThreshold = env.Float64("LOW_BALANCE_RATE_LIMIT_THRESHOLD", 0.5)
+
+	// LowBalanceRelayRateLimitNum bounds the number of relay API calls allowed for a
+	// low-balance user (balance below LowBalanceThreshold) within
+	// LowBalanceRelayRateLimitDuration. It defaults to GlobalRelayRateLimitNum so the
+	// out-of-the-box behavior is identical to the standard relay limit; operators
+	// lower it (or lengthen the window) to throttle users who have not topped up.
+	// The limiter engages only when its effective rate (this count divided by
+	// LowBalanceRelayRateLimitDuration) is stricter than the global relay rate;
+	// otherwise it stays a transparent no-op.
+	//
+	// Environment variable: LOW_BALANCE_RELAY_RATE_LIMIT
+	// Default: same as GlobalRelayRateLimitNum
+	LowBalanceRelayRateLimitNum = env.Int("LOW_BALANCE_RELAY_RATE_LIMIT", GlobalRelayRateLimitNum)
+
+	// LowBalanceRelayRateLimitDuration sets the window for the low-balance relay limit.
+	// Together with LowBalanceRelayRateLimitNum it defines the effective rate compared
+	// against the global relay rate to decide whether the low-balance limiter engages.
+	//
+	// Environment variable: LOW_BALANCE_RELAY_RATE_LIMIT_DURATION
+	// Default: same as GlobalRelayRateLimitDuration
+	// Unit: seconds
+	LowBalanceRelayRateLimitDuration = int64(env.Int("LOW_BALANCE_RELAY_RATE_LIMIT_DURATION", int(GlobalRelayRateLimitDuration)))
+
 	// ChannelRateLimitEnabled toggles per-channel rate limiting when true.
 	// When enabled, each channel has its own request limit defined in channel settings.
 	//
@@ -488,6 +702,23 @@ var (
 	// Default: 1200 seconds (20 minutes)
 	// Unit: seconds
 	CriticalRateLimitDuration int64 = 20 * 60
+
+	// RedeemFailureRateLimitNum bounds the number of FAILED redemption attempts a
+	// single authenticated user may make within RedeemFailureRateLimitDuration
+	// before further attempts are rejected with HTTP 429. This throttles
+	// enumeration/brute-force of redemption codes from a logged-in account.
+	// Successful redemptions never count toward this limit, so a legitimate user
+	// is unaffected. Set to 0 to disable.
+	//
+	// Environment variable: REDEEM_FAILURE_RATE_LIMIT
+	// Default: 5 failed attempts per 5 minutes
+	RedeemFailureRateLimitNum = env.Int("REDEEM_FAILURE_RATE_LIMIT", 5)
+
+	// RedeemFailureRateLimitDuration sets the window for redeem-failure rate limiting.
+	//
+	// Default: 600 seconds (10 minutes)
+	// Unit: seconds
+	RedeemFailureRateLimitDuration int64 = 10 * 60
 
 	// UploadRateLimitNum bounds the number of file uploads allowed per client
 	// within UploadRateLimitDuration.
@@ -659,14 +890,27 @@ var (
 	// Unit: seconds
 	UserContentRequestTimeout = env.Int("USER_CONTENT_REQUEST_TIMEOUT", 30)
 
+	// MaxRequestBodySizeMB caps how many bytes a single relay request body may
+	// contribute, both as uploaded bytes and as gzip-decompressed bytes.
+	//
+	// Without a cap, GzipDecodeMiddleware hands downstream readers an unbounded
+	// compress/gzip stream and common.GetRequestBody reads it fully into memory, so
+	// a ~1 MB upload of compressed zeros expands to ~1 GB of resident heap. The cap
+	// has to be generous because relay payloads legitimately carry base64 media.
+	//
+	// Environment variable: MAX_REQUEST_BODY_SIZE_MB
+	// Default: 128 MB
+	// Unit: megabytes; 0 or negative disables the limit
+	MaxRequestBodySizeMB = env.Int("MAX_REQUEST_BODY_SIZE_MB", 128)
+
 	// MaxInlineImageSizeMB limits the size of images that can be inlined as base64
 	// to prevent oversized payloads from overwhelming upstream providers.
 	//
 	// Environment variable: MAX_INLINE_IMAGE_SIZE_MB
-	// Default: 30 MB
+	// Default: 16 MB
 	// Unit: megabytes
 	MaxInlineImageSizeMB = func() int {
-		v := env.Int("MAX_INLINE_IMAGE_SIZE_MB", 30)
+		v := env.Int("MAX_INLINE_IMAGE_SIZE_MB", 16)
 		if v < 0 {
 			panic("MAX_INLINE_IMAGE_SIZE_MB must not be negative")
 		}
@@ -727,6 +971,44 @@ var (
 	// Default: true
 	EnablePrometheusMetrics = env.Bool("ENABLE_PROMETHEUS_METRICS", true)
 
+	// MetricsToken is the Bearer token required to access the /metrics endpoint.
+	// When empty (default), the endpoint returns 403 until configured.
+	//
+	// Environment variable: METRICS_TOKEN
+	// Default: "" (metrics endpoint blocked)
+	MetricsToken = strings.TrimSpace(env.String("METRICS_TOKEN", ""))
+
+	// MetricsMaxPathLabels bounds how many distinct normalized request paths
+	// may become HTTP metric "path" label values per process; further paths are
+	// recorded under "/other". Legitimate traffic uses a few hundred distinct
+	// normalized paths, while vulnerability scanners probe thousands, each of
+	// which would otherwise create permanent time series. Non-positive values
+	// fall back to the default.
+	//
+	// Environment variable: METRICS_MAX_PATH_LABELS
+	// Default: 1000
+	MetricsMaxPathLabels = env.Int("METRICS_MAX_PATH_LABELS", 1000)
+
+	// EnablePprof exposes the Go net/http/pprof profiling endpoints on a
+	// dedicated listener (see PprofListen) when true. Use it to debug live
+	// memory/CPU/goroutine usage with `go tool pprof`. Disabled by default
+	// because the profiling surface can leak internal data and add load.
+	//
+	// Environment variable: ENABLE_PPROF
+	// Default: false
+	EnablePprof = env.Bool("ENABLE_PPROF", false)
+
+	// PprofListen is the bind address for the pprof listener. It defaults to
+	// loopback so the profiling endpoints are only reachable locally (e.g. via
+	// an SSH tunnel: `ssh -L 6060:localhost:6060 <host>`). Bind it to a
+	// non-loopback address only behind a firewall/auth proxy, since pprof has
+	// no built-in authentication.
+	//
+	// Environment variable: PPROF_LISTEN
+	// Default: "localhost:6060"
+	// Example: "0.0.0.0:6060"
+	PprofListen = strings.TrimSpace(env.String("PPROF_LISTEN", "localhost:6060"))
+
 	// MetricQueueSize configures the buffered queue that aggregates success/failure
 	// events before processing. Larger queues handle burst traffic better.
 	//
@@ -779,10 +1061,7 @@ var (
 	// Default: ""
 	// Example: "100.97.108.34:4318"
 	OpenTelemetryEndpoint = func() string {
-		endpoint := strings.TrimSpace(env.String("OTEL_EXPORTER_OTLP_ENDPOINT", ""))
-		endpoint = strings.TrimPrefix(endpoint, "http://")
-		endpoint = strings.TrimPrefix(endpoint, "https://")
-		return endpoint
+		return normalizeOTLPEndpoint(env.String(EnvOpenTelemetryEndpoint, ""))
 	}()
 
 	// OpenTelemetryInsecure determines whether the OTLP exporters should skip
@@ -790,7 +1069,7 @@ var (
 	//
 	// Environment variable: OTEL_EXPORTER_OTLP_INSECURE
 	// Default: true
-	OpenTelemetryInsecure = env.Bool("OTEL_EXPORTER_OTLP_INSECURE", true)
+	OpenTelemetryInsecure = env.Bool(EnvOpenTelemetryInsecure, true)
 
 	// OpenTelemetryServiceName labels emitted telemetry with the logical
 	// service identifier. This appears in tracing backends and metrics UIs.
@@ -828,14 +1107,29 @@ var (
 	// Allowed values: "hourly", "daily", "weekly"
 	LogRotationInterval = strings.TrimSpace(strings.ToLower(env.String("LOG_ROTATION_INTERVAL", "daily")))
 
-	// LogRetentionDays determines how many days logs are kept before the
+	// LogRetentionDays determines how many days log FILES are kept before the
 	// retention worker purges them. Set to 0 to disable cleanup.
 	//
+	// The default stays 0 (never delete) under the standalone profile. Enabling
+	// it by default was considered and rejected: an existing deployment that
+	// upgrades without changing its configuration would have had years of
+	// accumulated log files deleted on first start, which is exactly the kind
+	// of surprise this project's backward-compatibility rules forbid. The
+	// unbounded-growth problem is real at high volume, so the scaled and
+	// external profiles enable retention -- but reaching those profiles is an
+	// explicit operator decision.
+	//
+	// Operators who leave every disk guard off are warned once at startup; see
+	// logger.StartLogRetentionCleaner.
+	//
+	// See also LOG_MAX_TOTAL_SIZE_MB and LOG_MIN_FREE_DISK_MB, which bound disk
+	// even when a single retention window does not fit on the volume.
+	//
 	// Environment variable: LOG_RETENTION_DAYS
-	// Default: 0 (disabled)
+	// Default: 0 (disabled) for standalone, 3 for scaled, 1 for external
 	// Unit: days
 	LogRetentionDays = func() int {
-		v := env.Int("LOG_RETENTION_DAYS", 0)
+		v := env.Int("LOG_RETENTION_DAYS", profileInt(ObservabilityProfile, 0, 3, 1))
 		if v < 0 {
 			return 0
 		}
@@ -950,16 +1244,17 @@ var (
 	//
 	// Environment variable: THEME
 	// Default: "modern"
-	// Allowed values: "default", "berry", "air", "modern"
+	// Allowed values: "berry", "air", "modern"
+	// Note: "default" is no longer supported and will be automatically
+	// redirected to "modern" for backward compatibility.
 	Theme = env.String("THEME", "modern")
 
 	// ValidThemes enumerates the built-in frontend themes.
 	// Used for validation when changing themes.
 	ValidThemes = map[string]bool{
-		"default": true,
-		"berry":   true,
-		"air":     true,
-		"modern":  true,
+		"berry":  true,
+		"air":    true,
+		"modern": true,
 	}
 )
 
@@ -1261,6 +1556,13 @@ var (
 	}
 )
 
+const (
+	// EnvResendAPIKey names the environment variable that provides the Resend API key.
+	EnvResendAPIKey = "RESEND_API_KEY"
+	// EnvEmailProvider names the environment variable that forces the email backend.
+	EnvEmailProvider = "EMAIL_PROVIDER"
+)
+
 // SMTP server settings for outbound email (password reset, verification, alerts).
 // All settings are runtime variables configured via admin UI.
 var (
@@ -1297,6 +1599,41 @@ var (
 	// Runtime variable (set via admin UI)
 	// Default: "" (no authentication)
 	SMTPToken = ""
+
+	// ResendAPIKey holds the API key for Resend.com email service.
+	// Used when EmailProvider is set to "resend".
+	//
+	// Runtime variable (set via admin UI; non-empty env value takes precedence)
+	// Default: ""
+	// Example: "re_123456789"
+	ResendAPIKey = env.String(EnvResendAPIKey, "")
+
+	// EmailProvider selects the outbound email backend.
+	// Valid values: "smtp" (default), "resend".
+	// When unset, the backend falls back to "resend" if ResendAPIKey is configured,
+	// otherwise "smtp" — preserving behaviour for installations upgraded from older versions.
+	//
+	// Runtime variable (set via admin UI; non-empty env value takes precedence)
+	// Default: "" (auto-detected as described above)
+	EmailProvider = strings.ToLower(strings.TrimSpace(env.String(EnvEmailProvider, "")))
+
+	// StripeSecretKey is the Stripe API secret key (sk_live_... or sk_test_...).
+	// Environment variable: STRIPE_SECRET_KEY
+	StripeSecretKey = env.String("STRIPE_SECRET_KEY", "")
+
+	// StripeWebhookSecret verifies incoming Stripe webhook signatures (whsec_...).
+	// Environment variable: STRIPE_WEBHOOK_SECRET
+	StripeWebhookSecret = env.String("STRIPE_WEBHOOK_SECRET", "")
+
+	// StripePublicBaseURL is the trusted public origin for Checkout success/cancel URLs.
+	// Prefer this over request Host headers. Example: https://oneapi.example.com
+	// Environment variable: STRIPE_PUBLIC_BASE_URL
+	// Default: "" (falls back to ServerAddress)
+	StripePublicBaseURL = strings.TrimRight(strings.TrimSpace(env.String("STRIPE_PUBLIC_BASE_URL", "")), "/")
+
+	// MinTopUpUSD is the minimum freeform USD top-up amount accepted via Stripe.
+	// Environment variable: MIN_TOPUP_USD. Default: 5.
+	MinTopUpUSD = env.Int("MIN_TOPUP_USD", 5)
 )
 
 // =============================================================================
@@ -1537,6 +1874,17 @@ func init() {
 
 	// Enable consumption logging by default
 	logConsumeEnabled.Store(true)
+
+	// Load the external UUID backfill settings. These are parsed strictly rather
+	// than through the silently-defaulting env helpers, so an out-of-range or
+	// unparseable value fails configuration loading instead of starting the
+	// backfill worker on an unintended budget or timeout.
+	MustLoadExternalUUIDBackfillSettings()
+
+	// Load the compact UUID storage settings under the same strict contract, so an
+	// invalid budget, interval, or timeout fails startup before the compact
+	// migration worker is created rather than after it has begun DDL.
+	MustLoadCompactUUIDSettings()
 
 	// Validate all environment variables with constraints
 	// This will panic if any validation fails, ensuring fast failure on misconfiguration

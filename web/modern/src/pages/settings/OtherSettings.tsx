@@ -2,10 +2,11 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
+import { useNotifications } from '@/components/ui/notifications';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { api } from '@/lib/api';
-import { zodResolver } from '@hookform/resolvers/zod';
+import { zodResolver } from '@/lib/zod-resolver';
 import { Info } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
@@ -22,10 +23,12 @@ const otherSchema = z.object({
   Theme: z.string().default(''),
 });
 
-type OtherForm = z.infer<typeof otherSchema>;
+type OtherFormInput = z.input<typeof otherSchema>;
+type OtherForm = z.output<typeof otherSchema>;
 
 export function OtherSettings() {
   const { t } = useTranslation();
+  const { notify } = useNotifications();
   const [loading, setLoading] = useState(true);
   const [updateData, setUpdateData] = useState<{
     tag_name: string;
@@ -46,7 +49,7 @@ export function OtherSettings() {
     [t]
   );
 
-  const form = useForm<OtherForm>({
+  const form = useForm<OtherFormInput, unknown, OtherForm>({
     resolver: zodResolver(otherSchema),
     defaultValues: {
       Footer: '',
@@ -85,26 +88,44 @@ export function OtherSettings() {
     try {
       setLoading(true);
       // Unified API call - complete URL with /api prefix
-      await api.put('/api/option/', { key, value });
-      console.log(`Updated ${key}`);
+      const response = await api.put('/api/option/', { key, value });
+      if (!response.data?.success) {
+        notify({
+          type: 'error',
+          title: t('other_settings.save_failed_title'),
+          message: response.data?.message || t('other_settings.save_failed_message'),
+        });
+        return false;
+      }
+      notify({
+        type: 'success',
+        title: t('other_settings.save_success_title'),
+        message: t('other_settings.save_success_message'),
+      });
+      return true;
     } catch (error) {
       console.error(`Error updating ${key}:`, error);
+      notify({
+        type: 'error',
+        title: t('other_settings.save_failed_title'),
+        message: (error as any)?.response?.data?.message || (error as Error)?.message || t('other_settings.save_failed_message'),
+      });
+      return false;
     } finally {
       setLoading(false);
     }
   };
 
   const submitField = async (key: keyof OtherForm) => {
-    const value = form.getValues(key);
+    const value = form.getValues(key) ?? '';
     await updateOption(key, value);
   };
 
   const checkUpdate = async () => {
     try {
-      // Unified API call - complete URL with /api prefix
-      const res = await api.get('/api/option/update');
-      const { success, data } = res.data;
-      if (success && data) {
+      const res = await fetch('https://api.github.com/repos/Laisky/one-api/releases/latest');
+      const data = await res.json();
+      if (data.tag_name) {
         setUpdateData(data);
       }
     } catch (error) {
@@ -221,7 +242,7 @@ export function OtherSettings() {
                       </FormLabel>
                       <div className="flex gap-2">
                         <FormControl>
-                          <Input placeholder="default" {...field} />
+                          <Input placeholder="modern" {...field} />
                         </FormControl>
                         <Button onClick={() => submitField('Theme')}>{t('other_settings.branding.save')}</Button>
                       </div>

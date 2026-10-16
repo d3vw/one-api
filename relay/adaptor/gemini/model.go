@@ -12,7 +12,11 @@ type ChatRequest struct {
 }
 
 type UsageMetadata struct {
-	PromptTokenCount        int                   `json:"promptTokenCount,omitempty"`
+	PromptTokenCount int `json:"promptTokenCount,omitempty"`
+	// CachedContentTokenCount is the portion of PromptTokenCount served from Gemini's
+	// context cache. Gemini includes these tokens in PromptTokenCount but discounts them,
+	// so they must be surfaced to bill the cached portion at CachedInputRatio.
+	CachedContentTokenCount int                   `json:"cachedContentTokenCount,omitempty"`
 	CandidatesTokenCount    int                   `json:"candidatesTokenCount,omitempty"`
 	TotalTokenCount         int                   `json:"totalTokenCount,omitempty"`
 	ThoughtsTokenCount      int                   `json:"thoughtsTokenCount,omitempty"`
@@ -46,6 +50,15 @@ type EmbeddingResponse struct {
 	Error      *Error          `json:"error,omitempty"`
 }
 
+// CountTokensResponse captures Gemini countTokens output for embedding preflight.
+// It includes the aggregate prompt token total and an optional modality breakdown.
+type CountTokensResponse struct {
+	TotalTokens             int                   `json:"totalTokens,omitempty"`
+	CachedContentTokenCount int                   `json:"cachedContentTokenCount,omitempty"`
+	PromptTokensDetails     []PromptTokensDetails `json:"promptTokensDetails,omitempty"`
+	Error                   *Error                `json:"error,omitempty"`
+}
+
 type Error struct {
 	Code    int    `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
@@ -57,6 +70,13 @@ type InlineData struct {
 	Data     string `json:"data"`
 }
 
+// FileData represents a file reference returned by Gemini responses.
+// It includes the MIME type and the URI where the file can be retrieved.
+type FileData struct {
+	MimeType string `json:"mimeType,omitempty"`
+	FileURI  string `json:"fileUri,omitempty"`
+}
+
 type FunctionCall struct {
 	FunctionName string `json:"name"`
 	Arguments    any    `json:"args"`
@@ -65,6 +85,7 @@ type FunctionCall struct {
 type Part struct {
 	Text         string        `json:"text,omitempty"`
 	InlineData   *InlineData   `json:"inlineData,omitempty"`
+	FileData     *FileData     `json:"fileData,omitempty"`
 	FunctionCall *FunctionCall `json:"functionCall,omitempty"`
 }
 

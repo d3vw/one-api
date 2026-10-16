@@ -10,15 +10,20 @@ import (
 	"github.com/Laisky/errors/v2"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/relay/meta"
-	"github.com/songquanpeng/one-api/relay/model"
+	billingratio "github.com/Laisky/one-api/relay/billing/ratio"
+	"github.com/Laisky/one-api/relay/meta"
+	"github.com/Laisky/one-api/relay/model"
 )
 
-// ModelConfig represents pricing and configuration information for a model
+// ModelConfig represents pricing and configuration information for a model.
 // This structure consolidates both pricing (Ratio, CompletionRatio) and
-// configuration (MaxTokens, etc.) to eliminate the need for separate ModelConfig
+// configuration (MaxTokens, etc.) to eliminate the need for separate ModelConfig.
+// TimeWindows are applied above Tiers: a matching time-of-day overlay is merged
+// into the base config before tier resolution.
 type ModelConfig struct {
-	Ratio float64 `json:"ratio"`
+	// PricingProvenance distinguishes reviewed media tariffs from missing prices.
+	PricingProvenance *PricingProvenance `json:"pricing_provenance,omitempty"`
+	Ratio             float64            `json:"ratio"`
 	// CompletionRatio represents the output rate / input rate
 	//
 	// The upstream channel applies distinct pricing for cache‑hit and cache‑miss inputs,
@@ -35,7 +40,7 @@ type ModelConfig struct {
 	CacheWrite1hRatio float64 `json:"cache_write_1h_ratio,omitempty"`
 	// Tiers contains tiered pricing data. If present, the first tier is the base
 	// Ratio/CompletionRatio/Cached* fields in this struct. Elements must be sorted
-	// ascending by InputTokenThreshold and represent the 2nd+ tiers.
+	// by input and output thresholds and represent the 2nd+ tiers.
 	Tiers []ModelRatioTier `json:"tiers,omitempty"`
 	// MaxTokens represents the maximum token limit for this model on this channel
 	// 0 means no limit (infinity)
@@ -46,12 +51,251 @@ type ModelConfig struct {
 	Audio *AudioPricingConfig `json:"audio,omitempty"`
 	// Image captures pricing metadata for image prompt and render billing.
 	Image *ImagePricingConfig `json:"image,omitempty"`
+	// Embedding captures modality-specific pricing metadata for embedding requests.
+	Embedding *EmbeddingPricingConfig `json:"embedding,omitempty"`
+	// PerCall captures flat per-invocation pricing metadata. When set, the model
+	// is billed and displayed as flat per call rather than per token, regardless
+	// of model type (rerank is the canonical example, but the schema is generic).
+	PerCall *PerCallPricingConfig `json:"per_call,omitempty"`
+	// PerPage captures flat per-processed-document-page pricing metadata. It is
+	// disjoint from PerCall and from token pricing: a model carrying it is billed
+	// by the provider's typed page count, never by tokens or invocations.
+	PerPage *PerPagePricingConfig `json:"per_page,omitempty"`
+	// TimeWindows holds time-of-day pricing overlays applied above Tiers.
+	// Empty means pricing is invariant across the request start time.
+	TimeWindows []TimeWindow `json:"time_windows,omitempty"`
+	// ContextLength is the total token context (input+output) the model supports.
+	// 0 means unspecified — caller should fall back to a reasonable default.
+	ContextLength int32 `json:"context_length,omitempty"`
+	// MaxOutputTokens is the maximum tokens the model can emit per response.
+	// 0 means unspecified — caller should fall back to ContextLength or a default.
+	MaxOutputTokens int32 `json:"max_output_tokens,omitempty"`
+	// InputModalities lists supported input modalities. Empty implies ["text"].
+	// Valid OpenRouter values include "text", "image", "file".
+	InputModalities []string `json:"input_modalities,omitempty"`
+	// OutputModalities lists supported output modalities. Empty implies ["text"].
+	OutputModalities []string `json:"output_modalities,omitempty"`
+	// SupportedFeatures advertises capabilities. Subset of:
+	// "tools", "json_mode", "structured_outputs", "logprobs", "web_search", "reasoning".
+	SupportedFeatures []string `json:"supported_features,omitempty"`
+	// SupportedSamplingParameters lists OpenAI-compatible sampling parameters this model accepts.
+	// Empty means caller should use a default conservative set.
+	SupportedSamplingParameters []string `json:"supported_sampling_parameters,omitempty"`
+	// SupportedReasoningEfforts enumerates the reasoning_effort levels this model accepts.
+	// Valid OpenAI-vocabulary values: "minimal","low","medium","high". Empty implies the
+	// model does not support a tunable reasoning_effort parameter (non-reasoning models,
+	// or providers that expose reasoning via a budget rather than a discrete level).
+	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts,omitempty"`
+	// DefaultReasoningEffort is the level the relay applies when a request omits
+	// reasoning_effort but the model supports it. Empty means callers must supply
+	// their own default; the OpenAI relay falls back to "medium" in that case.
+	DefaultReasoningEffort string `json:"default_reasoning_effort,omitempty"`
+	// MaxReasoningTokens caps the upstream reasoning budget (e.g., Anthropic
+	// `thinking.budget_tokens`, Gemini `thinkingBudget`). 0 means unspecified.
+	MaxReasoningTokens int32 `json:"max_reasoning_tokens,omitempty"`
+	// Quantization advertises numeric precision. Empty means unspecified.
+	// Valid OpenRouter values: "int4","int8","fp4","fp6","fp8","fp16","bf16","fp32".
+	Quantization string `json:"quantization,omitempty"`
+	// HuggingFaceID identifies the model on HuggingFace if applicable. Empty if not on HF.
+	HuggingFaceID string `json:"hugging_face_id,omitempty"`
+	// Description is a short human-readable description (optional).
+	Description string `json:"description,omitempty"`
+}
+
+// Clone returns a deep copy of the model configuration.
+// Parameters: none.
+// Returns: a copied ModelConfig whose slices, maps, and pricing blocks can be mutated safely.
+func (cfg ModelConfig) Clone() ModelConfig {
+	clone := cfg
+	if cfg.PricingProvenance != nil {
+		provenance := *cfg.PricingProvenance
+		clone.PricingProvenance = &provenance
+	}
+	if len(cfg.Tiers) > 0 {
+		clone.Tiers = append([]ModelRatioTier(nil), cfg.Tiers...)
+	}
+	if cfg.Video != nil {
+		clone.Video = cfg.Video.Clone()
+	}
+	if cfg.Audio != nil {
+		clone.Audio = cfg.Audio.Clone()
+	}
+	if cfg.Image != nil {
+		clone.Image = cfg.Image.Clone()
+	}
+	if cfg.Embedding != nil {
+		clone.Embedding = cfg.Embedding.Clone()
+	}
+	if cfg.PerCall != nil {
+		clone.PerCall = cfg.PerCall.Clone()
+	}
+	if cfg.PerPage != nil {
+		clone.PerPage = cfg.PerPage.Clone()
+	}
+	if len(cfg.TimeWindows) > 0 {
+		clone.TimeWindows = make([]TimeWindow, 0, len(cfg.TimeWindows))
+		for _, window := range cfg.TimeWindows {
+			clone.TimeWindows = append(clone.TimeWindows, window.Clone())
+		}
+	}
+	if len(cfg.InputModalities) > 0 {
+		clone.InputModalities = append([]string(nil), cfg.InputModalities...)
+	}
+	if len(cfg.OutputModalities) > 0 {
+		clone.OutputModalities = append([]string(nil), cfg.OutputModalities...)
+	}
+	if len(cfg.SupportedFeatures) > 0 {
+		clone.SupportedFeatures = append([]string(nil), cfg.SupportedFeatures...)
+	}
+	if len(cfg.SupportedSamplingParameters) > 0 {
+		clone.SupportedSamplingParameters = append([]string(nil), cfg.SupportedSamplingParameters...)
+	}
+	if len(cfg.SupportedReasoningEfforts) > 0 {
+		clone.SupportedReasoningEfforts = append([]string(nil), cfg.SupportedReasoningEfforts...)
+	}
+	return clone
+}
+
+// TimeWindow describes a wall-clock pricing overlay for a model.
+// Parameters: fields are JSON-configured schedule bounds and a sparse Overlay.
+// Returns: this type is data-only and does not return values.
+type TimeWindow struct {
+	Name       string       `json:"name,omitempty"`
+	TimeZone   string       `json:"timezone,omitempty"`
+	Ranges     []ClockRange `json:"ranges"`
+	DaysOfWeek []int        `json:"days_of_week,omitempty"`
+	DateFrom   string       `json:"date_from,omitempty"`
+	DateTo     string       `json:"date_to,omitempty"`
+	Overlay    ModelConfig  `json:"overlay"`
+}
+
+// Clone returns a deep copy of the time-window definition.
+// Parameters: none.
+// Returns: a copied TimeWindow whose overlay and slices can be mutated safely.
+func (w TimeWindow) Clone() TimeWindow {
+	clone := w
+	if len(w.Ranges) > 0 {
+		clone.Ranges = append([]ClockRange(nil), w.Ranges...)
+	}
+	if len(w.DaysOfWeek) > 0 {
+		clone.DaysOfWeek = append([]int(nil), w.DaysOfWeek...)
+	}
+	clone.Overlay = w.Overlay.Clone()
+	return clone
+}
+
+// ClockRange describes one local wall-clock span in a TimeWindow.
+// Parameters: Start and End use the "15:04" layout, where End <= Start crosses midnight.
+// Returns: this type is data-only and does not return values.
+type ClockRange struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+// EmbeddingPricingConfig captures modality-specific pricing metadata for embedding requests.
+// Token ratios are expressed per input token, while the USD-per-unit fields are used when
+// the relay only has image counts, audio durations, or video frame counts available.
+type EmbeddingPricingConfig struct {
+	TextTokenRatio     float64 `json:"text_token_ratio,omitempty"`
+	ImageTokenRatio    float64 `json:"image_token_ratio,omitempty"`
+	AudioTokenRatio    float64 `json:"audio_token_ratio,omitempty"`
+	VideoTokenRatio    float64 `json:"video_token_ratio,omitempty"`
+	DocumentTokenRatio float64 `json:"document_token_ratio,omitempty"`
+	UsdPerImage        float64 `json:"usd_per_image,omitempty"`
+	UsdPerAudioSecond  float64 `json:"usd_per_audio_second,omitempty"`
+	UsdPerVideoFrame   float64 `json:"usd_per_video_frame,omitempty"`
+	UsdPerDocumentPage float64 `json:"usd_per_document_page,omitempty"`
+}
+
+// HasData reports whether the embedding configuration contains any pricing metadata.
+func (cfg *EmbeddingPricingConfig) HasData() bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.TextTokenRatio != 0 || cfg.ImageTokenRatio != 0 || cfg.AudioTokenRatio != 0 ||
+		cfg.VideoTokenRatio != 0 || cfg.DocumentTokenRatio != 0 || cfg.UsdPerImage != 0 ||
+		cfg.UsdPerAudioSecond != 0 || cfg.UsdPerVideoFrame != 0 || cfg.UsdPerDocumentPage != 0
+}
+
+// Clone returns a copy of the embedding pricing configuration.
+func (cfg *EmbeddingPricingConfig) Clone() *EmbeddingPricingConfig {
+	if cfg == nil {
+		return nil
+	}
+	clone := *cfg
+	return &clone
+}
+
+// PerCallPricingConfig captures flat per-invocation pricing metadata, applicable
+// to any model billed per request regardless of token count (rerank is the most
+// common case today). Providers typically publish "$X per 1K calls" so the
+// canonical unit is USD per 1000 calls. Presence of this struct signals to the
+// display layer that the model is per-call billed; the underlying
+// ModelConfig.Ratio field continues to carry the quota-per-call value consumed
+// by the billing pipeline.
+type PerCallPricingConfig struct {
+	// UsdPerThousandCalls is the USD price per 1000 invocations (one invocation =
+	// one upstream request; for rerank, one query against up to the provider's
+	// per-call document cap).
+	UsdPerThousandCalls float64 `json:"usd_per_thousand_calls,omitempty"`
+}
+
+// HasData reports whether the per-call pricing configuration carries any data.
+func (cfg *PerCallPricingConfig) HasData() bool {
+	if cfg == nil {
+		return false
+	}
+	return true // A present per-call tariff may intentionally be free.
+}
+
+// Clone returns a copy of the per-call pricing configuration.
+func (cfg *PerCallPricingConfig) Clone() *PerCallPricingConfig {
+	if cfg == nil {
+		return nil
+	}
+	clone := *cfg
+	return &clone
+}
+
+// PerPagePricingConfig captures flat per-page pricing for document models whose
+// provider bills each processed page (for example a layout-parsing OCR service
+// priced per page). The canonical unit is USD per 1000 processed pages. A present
+// configuration with a zero price is an explicit free tariff; nil means the model
+// is not page-priced.
+type PerPagePricingConfig struct {
+	// UsdPerThousandPages is the USD price per 1000 processed document pages.
+	UsdPerThousandPages float64 `json:"usd_per_thousand_pages"`
+}
+
+// HasData reports whether the per-page pricing configuration is present. A
+// present tariff may intentionally be free, so presence alone carries meaning.
+func (cfg *PerPagePricingConfig) HasData() bool {
+	return cfg != nil
+}
+
+// Clone returns a copy of the per-page pricing configuration, or nil for nil.
+func (cfg *PerPagePricingConfig) Clone() *PerPagePricingConfig {
+	if cfg == nil {
+		return nil
+	}
+	clone := *cfg
+	return &clone
 }
 
 // VideoPricingConfig captures pricing metadata for video generation requests.
 // Pricing is expressed as a per-second USD cost that can be adjusted via resolution
 // multipliers relative to the base resolution.
 type VideoPricingConfig struct {
+	// TotalUsd is a legacy floating-point provider quote for the complete request.
+	// New estimators should set TotalUsdDecimal to preserve the provider's exact
+	// decimal quote through quota conversion.
+	TotalUsd float64 `json:"total_usd,omitempty"`
+	// TotalUsdDecimal is an exact provider quote for the complete request. When
+	// set, quota conversion uses this decimal directly instead of deriving a
+	// per-second float and multiplying it back.
+	TotalUsdDecimal string `json:"total_usd_decimal,omitempty"`
+	// InputImageUsd is the USD fee for each image/frame supplied to video generation.
+	InputImageUsd float64 `json:"input_image_usd,omitempty"`
 	// PerSecondUsd is the USD price per rendered second at the base resolution.
 	PerSecondUsd float64 `json:"per_second_usd,omitempty"`
 	// BaseResolution identifies the resolution treated as multiplier 1. Empty means unspecified.
@@ -66,7 +310,7 @@ func (cfg *VideoPricingConfig) HasData() bool {
 	if cfg == nil {
 		return false
 	}
-	if cfg.PerSecondUsd > 0 {
+	if cfg.TotalUsd > 0 || cfg.TotalUsdDecimal != "" || cfg.PerSecondUsd > 0 || cfg.InputImageUsd > 0 {
 		return true
 	}
 	return len(cfg.ResolutionMultipliers) > 0
@@ -78,8 +322,11 @@ func (cfg *VideoPricingConfig) Clone() *VideoPricingConfig {
 		return nil
 	}
 	clone := &VideoPricingConfig{
-		PerSecondUsd:   cfg.PerSecondUsd,
-		BaseResolution: cfg.BaseResolution,
+		TotalUsd:        cfg.TotalUsd,
+		TotalUsdDecimal: cfg.TotalUsdDecimal,
+		PerSecondUsd:    cfg.PerSecondUsd,
+		InputImageUsd:   cfg.InputImageUsd,
+		BaseResolution:  cfg.BaseResolution,
 	}
 	if len(cfg.ResolutionMultipliers) > 0 {
 		clone.ResolutionMultipliers = make(map[string]float64, len(cfg.ResolutionMultipliers))
@@ -138,8 +385,8 @@ func normalizeResolutionKey(value string) string {
 	return strconv.Itoa(width) + "x" + strconv.Itoa(height)
 }
 
-// ModelRatioTier describes pricing for a specific input token tier. It overrides
-// the base ModelConfig starting at InputTokenThreshold. Zero values for optional
+// ModelRatioTier describes pricing for a token-usage tier. It overrides the base
+// ModelConfig when both non-zero thresholds are met. Zero values for pricing
 // fields mean "inherit from base"; negative cached ratios mean free tokens.
 type ModelRatioTier struct {
 	// Base price for this tier (per input token)
@@ -157,6 +404,9 @@ type ModelRatioTier struct {
 
 	// The minimum input‑token count at which this tier becomes applicable
 	InputTokenThreshold int `json:"input_token_threshold"`
+
+	// The minimum output-token count at which this tier becomes applicable
+	OutputTokenThreshold int `json:"output_token_threshold,omitempty"`
 }
 
 // ToolPricingConfig describes the per-invocation pricing for a provider built-in tool.
@@ -183,6 +433,13 @@ type ChannelToolConfig struct {
 // applies when upstream returns audio completions. Per-second fields allow direct
 // billing of duration-based models.
 type AudioPricingConfig struct {
+	InputPriceQuantity float64 `json:"input_price_quantity,omitempty"`
+	// InputUnit makes direct input pricing explicit: characters, utf8_bytes, or seconds.
+	InputUnit               string  `json:"input_unit,omitempty"`
+	InputPriceUsd           float64 `json:"input_price_usd,omitempty"`
+	MinimumBillableSeconds  float64 `json:"minimum_billable_seconds,omitempty"`
+	BillingIncrementSeconds float64 `json:"billing_increment_seconds,omitempty"`
+
 	PromptRatio               float64 `json:"prompt_ratio,omitempty"`
 	CompletionRatio           float64 `json:"completion_ratio,omitempty"`
 	PromptTokensPerSecond     float64 `json:"prompt_tokens_per_second,omitempty"`
@@ -196,7 +453,7 @@ func (cfg *AudioPricingConfig) HasData() bool {
 		return false
 	}
 	return cfg.PromptRatio != 0 || cfg.CompletionRatio != 0 || cfg.PromptTokensPerSecond != 0 ||
-		cfg.CompletionTokensPerSecond != 0 || cfg.UsdPerSecond != 0
+		cfg.CompletionTokensPerSecond != 0 || cfg.UsdPerSecond != 0 || cfg.InputUnit != "" || cfg.InputPriceUsd != 0 || cfg.MinimumBillableSeconds != 0 || cfg.BillingIncrementSeconds != 0
 }
 
 // Clone returns a copy of the audio pricing configuration.
@@ -273,6 +530,28 @@ type ToolingDefaultsProvider interface {
 	DefaultToolingConfig() ChannelToolConfig
 }
 
+// ToolingDefaultsForModelProvider is implemented by adaptors whose built-in tool
+// defaults vary by model. When an adaptor implements this, the tooling-policy
+// builder prefers it over DefaultToolingConfig so per-model pricing is billed
+// correctly (e.g. Gemini grounded web search costs $14/1K queries for 3.x models
+// but $35/1K for 2.5 and earlier). Implementations must fall back to their
+// channel-wide defaults for unknown/empty model names.
+type ToolingDefaultsForModelProvider interface {
+	DefaultToolingConfigForModel(model string) ChannelToolConfig
+}
+
+// ChannelTypeAware is implemented by adaptors that serve more than one channel
+// type and therefore need to know which one they are answering for.
+//
+// The OpenAI adaptor backs every OpenAI-compatible channel (Doubao, MiniMax,
+// BaiduV2, ...), and each of those has its own pricing table. Code that builds an
+// adaptor outside the relay request path — pricing resolution, the admin
+// default-pricing endpoint — must call SetChannelType, otherwise the adaptor
+// answers with OpenAI's table for every channel.
+type ChannelTypeAware interface {
+	SetChannelType(channelType int)
+}
+
 type Adaptor interface {
 	Init(meta *meta.Meta)
 	GetRequestURL(meta *meta.Meta) (string, error)
@@ -291,11 +570,30 @@ type Adaptor interface {
 	GetCompletionRatio(modelName string) float64
 }
 
+// OCRAdaptor represents adaptors that can natively consume the dedicated OCR / layout-parsing DTO.
+// Adaptors must implement this interface to accept /v1/layout_parsing requests; otherwise the
+// controller will reject the call as unsupported. DoOCRResponse returns the provider's typed
+// billing receipt (token and page dimensions validated separately) even when it also returns
+// an error, so accepted work is settled exactly once.
+type OCRAdaptor interface {
+	ConvertOCRRequest(c *gin.Context, request *model.OCRRequest) (any, error)
+	DoOCRResponse(c *gin.Context, resp *http.Response, meta *meta.Meta) (*model.OCRReceipt, *model.ErrorWithStatusCode)
+}
+
 // RerankAdaptor represents adaptors that can natively consume the dedicated rerank DTO.
 // Adaptors must implement this interface to accept /v1/rerank requests; otherwise the
 // controller will reject the call as unsupported.
 type RerankAdaptor interface {
 	ConvertRerankRequest(c *gin.Context, request *model.RerankRequest) (any, error)
+}
+
+// VoiceCloneAdaptor represents adaptors that can natively consume the dedicated
+// voice-clone DTO. Adaptors must implement this interface to accept
+// /v1/voice/clones requests; otherwise the controller will reject the call as
+// unsupported.
+type VoiceCloneAdaptor interface {
+	ConvertVoiceCloneRequest(c *gin.Context, request *model.VoiceCloneRequest) (any, error)
+	DoVoiceCloneResponse(c *gin.Context, resp *http.Response, meta *meta.Meta) (usage *model.Usage, err *model.ErrorWithStatusCode)
 }
 
 // DefaultPricingMethods provides default implementations for adapters without specific pricing
@@ -307,7 +605,7 @@ func (d *DefaultPricingMethods) GetDefaultModelPricing() map[string]ModelConfig 
 
 func (d *DefaultPricingMethods) GetModelRatio(modelName string) float64 {
 	// Fallback to a reasonable default
-	return 2.5 * 0.000001 // 2.5 USD per million tokens
+	return 2.5 * billingratio.MilliTokensUsd // 2.5 USD per million tokens in internal quota units
 }
 
 func (d *DefaultPricingMethods) GetCompletionRatio(modelName string) float64 {

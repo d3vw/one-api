@@ -19,9 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Laisky/errors/v2"
 	"github.com/stretchr/testify/require"
 
-	"github.com/songquanpeng/one-api/common/config"
+	"github.com/Laisky/one-api/common/config"
 )
 
 type smtpCapture struct {
@@ -347,7 +348,8 @@ func startMockSMTPServer(t *testing.T, handler func(net.Conn)) (string, func()) 
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Temporary() {
 					continue
 				}
 				return

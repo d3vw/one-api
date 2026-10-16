@@ -3,11 +3,13 @@ package router
 import (
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/graceful"
-	"github.com/songquanpeng/one-api/controller"
-	"github.com/songquanpeng/one-api/middleware"
+	"github.com/Laisky/one-api/common/graceful"
+	"github.com/Laisky/one-api/controller"
+	"github.com/Laisky/one-api/middleware"
+	relaycontroller "github.com/Laisky/one-api/relay/controller"
 )
 
+// SetRelayRouter registers the public inference and MCP relay endpoints.
 func SetRelayRouter(router *gin.Engine) {
 	// Rewrite various Claude Code prefixes to the canonical /v1/messages path.
 	// Put this before other middlewares to avoid double-running them on redispatch.
@@ -18,12 +20,25 @@ func SetRelayRouter(router *gin.Engine) {
 		middleware.RewriteClaudeMessagesPrefix("/api/v1/v1/messages", router),
 	)
 
-	// Auto-detect API format for misrouted requests (e.g., Response API sent to chat/completions).
-	// This must be placed early in the chain, before authentication and other middlewares,
-	// so that misrouted requests are redirected to the correct endpoint with all middlewares applied.
-	router.Use(middleware.APIFormatAutoDetect(router))
 	router.Use(middleware.CORS())
+	// Bound the upload before anything reads it, then bound the decompressed stream
+	// inside the gzip middleware. Order matters: the cap has to be installed on the
+	// raw body first.
+	router.Use(middleware.RequestBodyLimit())
 	router.Use(middleware.GzipDecodeMiddleware())
+	// Detection reads the decoded body, so both byte limits must already be active.
+	// Redispatch sees normalized, uncompressed metadata and applies the same limits.
+	router.Use(middleware.APIFormatAutoDetect(router))
+
+	// OpenRouter provider listing endpoint. Public (no auth) since OpenRouter
+	// scrapes this during onboarding and periodic refresh. Returns the model
+	// catalog in the OpenRouter upstream-provider schema described at
+	// https://openrouter.ai/docs/guides/get-started/for-providers.
+	openRouterRouter := router.Group("/openrouter/v1")
+	{
+		openRouterRouter.GET("/models", controller.OpenRouterListModels)
+	}
+
 	// https://platform.openai.com/docs/api-reference/introduction
 	modelsRouter := router.Group("/v1/models")
 	modelsRouter.Use(middleware.TokenAuth())
@@ -32,15 +47,19 @@ func SetRelayRouter(router *gin.Engine) {
 		modelsRouter.GET("/:model", controller.RetrieveModel)
 	}
 
-	router.POST("/mcp", middleware.TokenAuth(), controller.MCPProxy)
+	// MCP Streamable HTTP transport: a single endpoint serves MCP 2026-07-28
+	// requests and transparently delegates legacy initialize/session clients.
+	router.Any("/mcp", middleware.TokenAuth(), controller.MCPProxyLatest)
 
 	relayMws := []gin.HandlerFunc{
 		// Track in-flight requests for graceful shutdown/drain
 		func(c *gin.Context) { done := graceful.BeginRequest(); defer done(); c.Next() },
 		middleware.RelayPanicRecover(), middleware.TokenAuth(),
+		middleware.GlobalRelayRateLimit(),
+		relaycontroller.ReplayAsyncVideoTask,
 		middleware.BindAsyncTaskChannel(),
 		middleware.Distribute(),
-		middleware.GlobalRelayRateLimit(),
+		middleware.LowBalanceRelayRateLimit(),
 		middleware.ChannelRateLimit(),
 	}
 
@@ -48,10 +67,14 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router := router.Group("/v1")
 	relayV1Router.Use(relayMws...)
 
+	relayV1Router.POST("/systemone", relaycontroller.RelaySystemOne)
 	relayV1Router.GET("/realtime", controller.RelayRealtime)
+	// Ephemeral credentials authorize upstream usage that this gateway cannot bill.
+	// Keep Realtime traffic on the metered WebSocket relay only.
 	relayV1Router.Any("/oneapi/proxy/:channelid/*target", controller.Relay)
 	relayV1Router.POST("/completions", controller.Relay)
 	relayV1Router.POST("/chat/completions", controller.Relay)
+	relayV1Router.GET("/responses", controller.Relay)
 	relayV1Router.POST("/responses", controller.Relay)
 	relayV1Router.GET("/responses/:response_id", controller.RelayResponseGet)
 	relayV1Router.DELETE("/responses/:response_id", controller.RelayResponseDelete)
@@ -62,10 +85,17 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router.POST("/images/edits", controller.Relay)
 	relayV1Router.POST("/images/variations", controller.RelayNotImplemented)
 	relayV1Router.POST("/videos", controller.Relay)
+	relayV1Router.POST("/videos/generations", controller.Relay)
 	relayV1Router.GET("/videos", controller.Relay)
 	relayV1Router.GET("/videos/:video_id", controller.Relay)
 	relayV1Router.GET("/videos/:video_id/content", controller.Relay)
 	relayV1Router.DELETE("/videos/:video_id", controller.Relay)
+	relayV1Router.POST("/async/videos", controller.Relay)
+	asyncRead := router.Group("/v1/async/videos")
+	asyncRead.Use(func(c *gin.Context) { done := graceful.BeginRequest(); defer done(); c.Next() }, middleware.RelayPanicRecover(), middleware.TokenAuth(), middleware.GlobalRelayRateLimit())
+	asyncRead.GET("/:video_id", relaycontroller.GetAsyncVideoTask)
+	relayV1Router.POST("/voice/clones", controller.Relay)
+	relayV1Router.POST("/voice/clone", controller.Relay)
 	relayV1Router.POST("/embeddings", controller.Relay)
 	relayV1Router.POST("/rerank", controller.Relay)
 	relayV1Router.POST("/engines/:model/embeddings", controller.Relay)
@@ -112,7 +142,38 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router.GET("/threads/:id/runs/:runsId/steps", controller.RelayNotImplemented)
 
 	// -------------------------------------
+	// Gateway Conversations API. These endpoints are owner-scoped state CRUD that
+	// perform no upstream call and must NOT enter channel distribution (proposal
+	// row V11), so they use token auth but not the Distribute middleware. When the
+	// response-state feature is disabled the handlers report not-found.
+	conversationsMws := []gin.HandlerFunc{
+		func(c *gin.Context) { done := graceful.BeginRequest(); defer done(); c.Next() },
+		middleware.RelayPanicRecover(),
+		middleware.TokenAuth(),
+		// Throttle the quota-free Conversations write path per token so it cannot be
+		// abused into unbounded gateway-state growth (proposal row L09, ST-019).
+		middleware.ConversationsRateLimit(),
+	}
+	conversationsRouter := router.Group("/v1/conversations")
+	conversationsRouter.Use(conversationsMws...)
+	conversationsRouter.POST("", controller.RelayConversationCreate)
+	conversationsRouter.GET("/:conversation_id", controller.RelayConversationGet)
+	conversationsRouter.POST("/:conversation_id", controller.RelayConversationUpdate)
+	conversationsRouter.DELETE("/:conversation_id", controller.RelayConversationDelete)
+	conversationsRouter.POST("/:conversation_id/items", controller.RelayConversationItemsCreate)
+	conversationsRouter.GET("/:conversation_id/items", controller.RelayConversationItemsList)
+	conversationsRouter.GET("/:conversation_id/items/:item_id", controller.RelayConversationItemGet)
+	conversationsRouter.DELETE("/:conversation_id/items/:item_id", controller.RelayConversationItemDelete)
+
+	// -------------------------------------
 	relayV2Router := router.Group("/v2")
 	relayV2Router.Use(relayMws...)
 	relayV2Router.POST("/rerank", controller.Relay)
+
+	// -------------------------------------
+	// Zhipu-compatible OCR endpoint: /api/paas/v4/layout_parsing
+	relayZhipuRouter := router.Group("/api/paas/v4")
+	relayZhipuRouter.Use(relayMws...)
+	relayZhipuRouter.POST("/layout_parsing", controller.Relay)
+	relayZhipuRouter.POST("/voice/clone", controller.Relay)
 }

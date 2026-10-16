@@ -1,17 +1,26 @@
 import { api } from '@/lib/api';
+import * as oauth from '@/lib/oauth';
 import { useAuthStore } from '@/lib/stores/auth';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { vi } from 'vitest';
 import { LoginPage } from '../LoginPage.impl';
 
 // Mock the auth store
 vi.mock('@/lib/stores/auth');
 vi.mock('@/lib/api');
+vi.mock('@/lib/oauth', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/oauth')>('@/lib/oauth');
+  return {
+    ...actual,
+    getOAuthState: vi.fn(),
+  };
+});
 
 const mockLogin = vi.fn();
 const mockUseAuthStore = useAuthStore as any;
 const mockApiGet = vi.mocked(api.get);
+const mockGetOAuthState = vi.mocked(oauth.getOAuthState);
 
 // Mock localStorage
 const mockLocalStorage = {
@@ -43,6 +52,7 @@ describe('LoginPage', () => {
         data: { turnstile_check: false },
       },
     } as any);
+    mockGetOAuthState.mockReset();
     mockUseAuthStore.mockReturnValue({
       login: mockLogin,
     });
@@ -191,6 +201,57 @@ describe('LoginPage', () => {
     });
   });
 
+  it('shows the disabled-password notice but keeps the form visible so root can still log in', async () => {
+    // Backend says password_login is off — UI should warn the user, but must
+    // not hide the form (root needs it to recover access).
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          system_name: 'Test API',
+          turnstile_check: false,
+          password_login: false,
+          oidc: true,
+          oidc_client_id: 'oidc-client',
+          oidc_authorization_endpoint: 'https://idp.example.com/authorize',
+        },
+      },
+    } as any);
+    mockLocalStorage.getItem.mockReturnValue(JSON.stringify({ system_name: 'Test API', password_login: false, oidc: true }));
+
+    renderLoginPage();
+
+    const notice = await screen.findByTestId('password-login-disabled-notice');
+    expect(notice).toBeInTheDocument();
+    expect(notice.textContent).toMatch(/password login is disabled/i);
+
+    // Form must remain so the root account can still recover.
+    expect(screen.getByLabelText(/username/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/password/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeInTheDocument();
+  });
+
+  it('omits the disabled notice when password_login is enabled', async () => {
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          system_name: 'Test API',
+          turnstile_check: false,
+          password_login: true,
+        },
+      },
+    } as any);
+    mockLocalStorage.getItem.mockReturnValue(JSON.stringify({ system_name: 'Test API', password_login: true }));
+
+    renderLoginPage();
+
+    await screen.findByLabelText(/username/i);
+    expect(screen.queryByTestId('password-login-disabled-notice')).not.toBeInTheDocument();
+  });
+
   it('shows back to login button in TOTP mode', async () => {
     const mockApiPost = vi.mocked(api.post);
     mockApiPost.mockResolvedValueOnce({
@@ -222,5 +283,165 @@ describe('LoginPage', () => {
     expect(screen.queryByPlaceholderText(/6-digit totp code/i)).not.toBeInTheDocument();
     expect(usernameInput).not.toBeDisabled();
     expect(passwordInput).not.toBeDisabled();
+  });
+
+  it('shows the localized OAuth state error when state acquisition fails without a message', async () => {
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          system_name: 'Test API',
+          turnstile_check: false,
+          oidc: true,
+          oidc_client_id: 'oidc-client',
+          oidc_authorization_endpoint: 'https://idp.example.com/authorize',
+        },
+      },
+    } as any);
+    mockLocalStorage.getItem.mockReturnValue(
+      JSON.stringify({
+        system_name: 'Test API',
+        oidc: true,
+        oidc_client_id: 'oidc-client',
+        oidc_authorization_endpoint: 'https://idp.example.com/authorize',
+      })
+    );
+    mockGetOAuthState.mockRejectedValueOnce(new Error(''));
+
+    renderLoginPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'OIDC' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Unable to start OAuth. Please try again.')).toBeInTheDocument();
+    });
+    expect(mockGetOAuthState).toHaveBeenCalledTimes(1);
+  });
+
+  it('submits the WeChat verification code with POST and an encoded query string', async () => {
+    const mockApiPost = vi.mocked(api.post);
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({
+      data: {
+        success: true,
+        data: { system_name: 'Test API', turnstile_check: false, wechat_login: true },
+      },
+    } as any);
+    mockLocalStorage.getItem.mockReturnValue(JSON.stringify({ system_name: 'Test API', wechat_login: true }));
+    mockApiPost.mockResolvedValueOnce({
+      data: { success: false, message: 'wechat rejected' },
+    } as any);
+
+    renderLoginPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'WeChat' }));
+    const codeInput = await screen.findByPlaceholderText('Verification code');
+    fireEvent.change(codeInput, { target: { value: 'a&b=c' } });
+    fireEvent.keyDown(codeInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getByText('wechat rejected')).toBeInTheDocument();
+    });
+
+    // WeChat code login is a state-changing POST; the legacy GET now returns 405.
+    expect(mockApiPost).toHaveBeenCalledWith('/api/oauth/wechat?code=a%26b%3Dc');
+    expect(mockApiGet).not.toHaveBeenCalledWith(expect.stringContaining('/api/oauth/wechat'));
+  });
+
+  it('prompts for TOTP in the WeChat modal and completes the login without resending the consumed code', async () => {
+    const mockApiPost = vi.mocked(api.post);
+    mockApiPost.mockReset();
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({
+      data: {
+        success: true,
+        data: { system_name: 'Test API', turnstile_check: false, wechat_login: true },
+      },
+    } as any);
+    mockLocalStorage.getItem.mockReturnValue(JSON.stringify({ system_name: 'Test API', wechat_login: true }));
+    const user = { id: 9, username: 'wechat-2fa', role: 1 };
+    mockApiPost.mockImplementation(async (url: string, body?: any) => {
+      if (url.startsWith('/api/oauth/wechat?')) {
+        return { data: { success: false, message: 'totp_required', data: { totp_required: true } } } as any;
+      }
+      if (url === '/api/oauth/totp') {
+        return body?.totp_code === '123456'
+          ? ({ data: { success: true, message: '', data: user } } as any)
+          : ({ data: { success: false, message: 'Invalid TOTP code' } } as any);
+      }
+      throw new Error(`unexpected POST ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/login']}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/dashboard" element={<div>dashboard-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'WeChat' }));
+    const codeInput = await screen.findByPlaceholderText('Verification code');
+    fireEvent.change(codeInput, { target: { value: 'wx-code' } });
+    fireEvent.keyDown(codeInput, { key: 'Enter' });
+
+    // The modal swaps the consumed WeChat code input for the TOTP prompt.
+    expect(await screen.findByTestId('oauth-totp-prompt')).toBeInTheDocument();
+    expect(screen.getByText('Two-Factor Authentication')).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('Verification code')).not.toBeInTheDocument();
+    expect(mockLogin).not.toHaveBeenCalled();
+
+    const totpInput = screen.getByLabelText('TOTP Code');
+    fireEvent.change(totpInput, { target: { value: '000000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify TOTP' }));
+    expect(await screen.findByText('Invalid TOTP code')).toBeInTheDocument();
+    expect(screen.getByTestId('oauth-totp-prompt')).toBeInTheDocument();
+    expect(mockLogin).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('TOTP Code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify TOTP' }));
+
+    expect(await screen.findByText('dashboard-page')).toBeInTheDocument();
+    expect(mockLogin).toHaveBeenCalledWith(user, '');
+    const wechatCalls = mockApiPost.mock.calls.filter(([url]) => String(url).startsWith('/api/oauth/wechat'));
+    expect(wechatCalls).toEqual([['/api/oauth/wechat?code=wx-code']]);
+    const totpBodies = mockApiPost.mock.calls.filter(([url]) => url === '/api/oauth/totp').map(([, body]) => body);
+    expect(totpBodies).toEqual([{ totp_code: '000000' }, { totp_code: '123456' }]);
+  });
+
+  it('still logs in directly from the WeChat modal when the account has no TOTP', async () => {
+    const mockApiPost = vi.mocked(api.post);
+    mockApiPost.mockReset();
+    mockApiGet.mockReset();
+    mockApiGet.mockResolvedValue({
+      data: {
+        success: true,
+        data: { system_name: 'Test API', turnstile_check: false, wechat_login: true },
+      },
+    } as any);
+    mockLocalStorage.getItem.mockReturnValue(JSON.stringify({ system_name: 'Test API', wechat_login: true }));
+    const user = { id: 10, username: 'wechat-plain', role: 1 };
+    mockApiPost.mockResolvedValueOnce({ data: { success: true, message: '', data: user } } as any);
+
+    render(
+      <MemoryRouter initialEntries={['/login']}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/dashboard" element={<div>dashboard-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'WeChat' }));
+    const codeInput = await screen.findByPlaceholderText('Verification code');
+    fireEvent.change(codeInput, { target: { value: 'wx-code' } });
+    fireEvent.keyDown(codeInput, { key: 'Enter' });
+
+    expect(await screen.findByText('dashboard-page')).toBeInTheDocument();
+    expect(mockLogin).toHaveBeenCalledWith(user, '');
+    expect(screen.queryByTestId('oauth-totp-prompt')).not.toBeInTheDocument();
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
   });
 });

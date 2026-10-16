@@ -6,32 +6,32 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/graceful"
-	"github.com/songquanpeng/one-api/common/metrics"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/pricing"
-	"github.com/songquanpeng/one-api/relay/tooling"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	metalib "github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/pricing"
+	"github.com/Laisky/one-api/relay/tooling"
 )
 
 // RelayResponseAPIHelper handles Response API requests with direct pass-through
 func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	lg := gmw.GetLogger(c)
-	ctx := gmw.Ctx(c)
 	meta := metalib.GetByContext(c)
+	if handled, wsErr := maybeHandleResponseAPIWebSocket(c, meta); wsErr != nil {
+		return wsErr
+	} else if handled {
+		return nil
+	}
 	if err := logClientRequestPayload(c, "response_api"); err != nil {
 		return openai.ErrorWrapper(err, "invalid_response_api_request", http.StatusBadRequest)
 	}
@@ -46,6 +46,14 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	// get & validate Response API request
 	responseAPIRequest, err := getAndValidateResponseAPIRequest(c)
 	if err != nil {
+		if errors.Is(err, openai.ErrResponseBackgroundUnsupported) {
+			return openai.ErrorWrapper(err, "background_not_supported", http.StatusBadRequest)
+		}
+		if errors.Is(err, errStateSelectorsMutuallyExclusive) {
+			// Mutually exclusive state selectors get the documented state code
+			// (Section 6, rows A01/E01) instead of the generic request error.
+			return openai.ErrorWrapper(err, codeInvalidStateSelector, http.StatusBadRequest)
+		}
 		return openai.ErrorWrapper(err, "invalid_response_api_request", http.StatusBadRequest)
 	}
 	meta.OriginModelName = responseAPIRequest.Model
@@ -90,7 +98,6 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		lg.Debug("response api request routed through chat fallback",
 			zap.String("origin_model", meta.OriginModelName),
 			zap.String("actual_model", meta.ActualModelName),
-			zap.Int("channel_id", meta.ChannelId),
 			zap.Int("channel_type", meta.ChannelType),
 		)
 		return relayResponseAPIThroughChat(c, meta, responseAPIRequest)
@@ -103,6 +110,29 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	metalib.Set2Context(c, meta)
 	c.Set(ctxkey.ConvertedRequest, responseAPIRequest)
 
+	// Resolve a conversation selector under owner scope before the native call. A
+	// native provider can never continue a gateway conversation, so the owner's
+	// conversation diverts to the hydrating fallback and every other selector
+	// fails closed; no conversation ID is ever forwarded upstream.
+	if divert, gwErr := resolveNativeConversation(c, meta, responseAPIRequest); gwErr != nil {
+		return gwErr
+	} else if divert {
+		return relayResponseAPIThroughChat(c, meta, responseAPIRequest)
+	}
+	// Resolve a gateway previous_response_id against provider affinity before the
+	// native call (ST-021, Section 5.6 step 4). Same-provider continuations are
+	// rewritten to the upstream handle in place; a gateway parent that cannot be
+	// honored on this native provider diverts to the hydrating fallback path. Done
+	// before pre-consume so a divert bills once, on the path that actually runs.
+	if divert, gwErr := resolveNativePreviousResponse(c, meta, responseAPIRequest); gwErr != nil {
+		return gwErr
+	} else if divert {
+		return relayResponseAPIThroughChat(c, meta, responseAPIRequest)
+	}
+	// Snapshot the pre-call state so the native result can be committed with its
+	// upstream handle after completion (ST-021). No-op when the feature is inactive.
+	capturePendingStateCommit(c, meta, responseAPIRequest)
+
 	if pruned := tooling.PruneDisallowedResponseBuiltins(responseAPIRequest, meta, channelRecord, requestAdaptor); len(pruned) > 0 {
 		for _, name := range pruned {
 			delete(requestedBuiltins, name)
@@ -112,24 +142,44 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	if err := tooling.ValidateRequestedBuiltins(responseAPIRequest.Model, meta, channelRecord, requestAdaptor, requestedBuiltins); err != nil {
 		return openai.ErrorWrapper(err, "tool_not_allowed", http.StatusBadRequest)
 	}
+	// Validate every surviving tool, including types unknown to the builtin
+	// registry, before reserving quota. The wire boundary repeats this check.
+	if err := validateNativeResponseToolBilling(responseAPIRequest.Tools); err != nil {
+		return openai.ErrorWrapper(err, "tool_billing_not_supported", http.StatusBadRequest)
+	}
 
 	// get channel model ratio
 	channelModelRatio, channelCompletionRatio := getChannelRatios(c)
+	channelModelConfigs := getChannelModelConfigs(c)
 
 	// get model ratio using three-layer pricing system
-	pricingAdaptor := relay.GetAdaptor(meta.ChannelType)
-	modelRatio := pricing.GetModelRatioWithThreeLayers(responseAPIRequest.Model, channelModelRatio, pricingAdaptor)
-	completionRatio := pricing.GetCompletionRatioWithThreeLayers(responseAPIRequest.Model, channelCompletionRatio, pricingAdaptor)
+	pricingAdaptor := resolvePricingAdaptor(meta)
+	modelRatio := pricing.ResolveModelRatioAt(responseAPIRequest.Model, channelModelConfigs, channelModelRatio, pricingAdaptor, meta.StartTime)
+	completionRatio := pricing.ResolveCompletionRatioAt(responseAPIRequest.Model, channelModelConfigs, channelCompletionRatio, pricingAdaptor, meta.StartTime)
 	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
 
 	ratio := modelRatio * groupRatio
 	outputRatio := ratio * completionRatio
 	backgroundEnabled := responseAPIRequest.Background != nil && *responseAPIRequest.Background
 
+	// Tiered native requests quote and dispatch the same normalized bytes.
+	// Flat pricing retains its existing preparation and reservation order.
+	var preparedBody []byte
+	tierConfig, _ := pricing.ResolveModelConfigRatioOnly(responseAPIRequest.Model, channelModelConfigs, pricingAdaptor, meta.StartTime)
+	if len(tierConfig.Tiers) > 0 {
+		preparedBody, err = prepareResponseTierBody(c, meta, responseAPIRequest, requestAdaptor)
+		if err != nil {
+			if errors.Is(err, common.ErrAmbiguousJSONKey) {
+				return openai.ErrorWrapper(err, "invalid_request_error", http.StatusBadRequest)
+			}
+			return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
+		}
+	}
+
 	// pre-consume quota based on estimated input tokens
 	promptTokens := getResponseAPIPromptTokens(gmw.Ctx(c), responseAPIRequest)
 	meta.PromptTokens = promptTokens
-	preConsumedQuota, bizErr := preConsumeResponseAPIQuota(c, responseAPIRequest, promptTokens, ratio, outputRatio, backgroundEnabled, meta)
+	preConsumedQuota, bizErr := preConsumeResponseAPIQuota(c, responseAPIRequest, promptTokens, ratio, outputRatio, backgroundEnabled, meta, preparedBody)
 	if bizErr != nil {
 		lg.Warn("preConsumeResponseAPIQuota failed",
 			zap.Error(bizErr.RawError),
@@ -137,14 +187,29 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			zap.Int("status_code", bizErr.StatusCode))
 		return bizErr
 	}
+	markPreConsumed(c, preConsumedQuota)
+	defer billingAuditSafetyNet(c)
+
+	// Record provisional consume log immediately so that every pre-consume has an
+	// audit trail, even if post-billing never runs (e.g., handler blocks, panics).
+	provisionalLogId := recordProvisionalLog(c, meta, responseAPIRequest.Model, preConsumedQuota)
+	c.Set(ctxkey.ProvisionalLogId, provisionalLogId)
 
 	requestAdaptor.Init(meta)
 
 	// get request body - for Response API, we pass through directly without conversion,
 	// but ensure mapped model is used in the outgoing JSON
-	requestBody, err := getResponseAPIRequestBody(c, meta, responseAPIRequest, requestAdaptor)
-	if err != nil {
-		return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
+	var requestBody io.Reader
+	if len(preparedBody) > 0 {
+		requestBody = bytes.NewReader(preparedBody)
+	} else {
+		requestBody, err = getResponseAPIRequestBody(c, meta, responseAPIRequest, requestAdaptor)
+		if err != nil {
+			if errors.Is(err, common.ErrAmbiguousJSONKey) {
+				return openai.ErrorWrapper(err, "invalid_request_error", http.StatusBadRequest)
+			}
+			return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
+		}
 	}
 
 	// for debug
@@ -164,7 +229,8 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	// do request
 	resp, err := requestAdaptor.DoRequest(c, meta, requestBody)
 	if err != nil {
-		// ErrorWrapper will log the error, so we don't need to log it here
+		// Refund pre-consumed quota since the upstream request failed before any tokens were consumed
+		scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "do_request_failed")
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
 	upstreamCapture := wrapUpstreamResponse(resp)
@@ -173,17 +239,20 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	{
 		quotaId := c.GetInt(ctxkey.Id)
 		requestId := c.GetString(ctxkey.RequestId)
-		estimatedTokens := int64(promptTokens)
+		promptQuota := float64(promptTokens) * ratio
+		completionQuota := 0.0
 		if responseAPIRequest.MaxOutputTokens != nil {
-			estimatedTokens += int64(*responseAPIRequest.MaxOutputTokens)
+			completionQuota = float64(*responseAPIRequest.MaxOutputTokens) * outputRatio
 		}
-		estimated := int64(float64(estimatedTokens) * ratio)
+		estimated := int64(promptQuota + completionQuota)
+		if len(preparedBody) > 0 {
+			estimated = max(estimated, preConsumedQuota)
+		}
 		if estimated <= 0 {
 			estimated = preConsumedQuota
 		}
 		if requestId == "" {
-			lg.Warn("request id missing when recording provisional user request cost",
-				zap.Int("user_id", quotaId))
+			lg.Warn("request id missing when recording provisional user request cost")
 		} else if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, estimated); err != nil {
 			lg.Warn("record provisional user request cost failed", zap.Error(err), zap.String("request_id", requestId))
 		}
@@ -191,9 +260,7 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	// Check for HTTP errors
 	if resp.StatusCode != http.StatusOK {
-		graceful.GoCritical(ctx, "returnPreConsumedQuota", func(cctx context.Context) {
-			billing.ReturnPreConsumedQuota(cctx, preConsumedQuota, c.GetInt(ctxkey.TokenId))
-		})
+		scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "upstream_http_error")
 		// Reconcile provisional record to 0 since upstream returned error
 		quotaId := c.GetInt(ctxkey.Id)
 		requestId := c.GetString(ctxkey.RequestId)
@@ -205,7 +272,32 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	// do response
 	c.Set(ctxkey.SkipAdaptorResponseBodyLog, true)
-	usage, respErr := requestAdaptor.DoResponse(c, resp, meta)
+	var usage *relaymodel.Usage
+	var respErr *relaymodel.ErrorWithStatusCode
+	if supportsDeepSeekNativeResponseAPI(meta) {
+		// The dedicated DeepSeek adaptor handles Chat Completions responses. V4
+		// Flash's native Responses endpoint must retain its SSE/JSON wire format,
+		// especially plaintext reasoning items replayed after tool calls.
+		if meta.IsStream {
+			var responseText string
+			respErr, responseText, usage = openai.ResponseAPIDirectStreamHandler(c, resp, meta.Mode)
+			if usage == nil || usage.TotalTokens == 0 {
+				usage = openai.ResponseText2Usage(responseText, meta.ActualModelName, meta.PromptTokens)
+			}
+			openai.AnnotateResponseStreamUsage(c, usage)
+		} else {
+			respErr, usage = openai.ResponseAPIDirectHandler(c, resp, meta.PromptTokens, meta.ActualModelName)
+		}
+	} else {
+		usage, respErr = requestAdaptor.DoResponse(c, resp, meta)
+	}
+	lg.Debug("response api DoResponse returned",
+		zap.Bool("has_usage", usage != nil),
+		zap.Bool("has_error", respErr != nil),
+		zap.Any("error_detail", respErr),
+		zap.String("model", meta.ActualModelName),
+		zap.String("request_id", c.GetString(ctxkey.RequestId)),
+	)
 	if upstreamCapture != nil {
 		logUpstreamResponseFromCapture(lg, resp, upstreamCapture, "response_api")
 	} else {
@@ -216,67 +308,61 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		// proceed to billing to ensure forwarded requests are charged; do not refund pre-consumed quota.
 		// Otherwise, refund pre-consumed quota and return error.
 		if usage == nil {
-			graceful.GoCritical(ctx, "returnPreConsumedQuota", func(cctx context.Context) {
-				billing.ReturnPreConsumedQuota(cctx, preConsumedQuota, c.GetInt(ctxkey.TokenId))
-			})
+			lg.Warn("response api DoResponse failed without usage, refunding pre-consumed quota",
+				zap.Int64("pre_consumed_quota", preConsumedQuota),
+				zap.String("request_id", c.GetString(ctxkey.RequestId)),
+			)
+			scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "do_response_failed_without_usage")
 			return respErr
 		}
+		lg.Debug("response api DoResponse failed but usage available, proceeding to billing",
+			zap.Int("prompt_tokens", usage.PromptTokens),
+			zap.Int("completion_tokens", usage.CompletionTokens),
+			zap.String("request_id", c.GetString(ctxkey.RequestId)),
+		)
 		// Fall through to billing with available usage
 	}
 
+	// Commit the native Responses result to gateway state so its upstream id is
+	// retrievable over HTTP and can back a same-provider continuation or a
+	// stateless-client checkpoint (ST-021). Runs on the same completion fact as
+	// billing; no-op when the feature is inactive or store=false.
+	commitNativeResponseState(c, meta)
+
+	applyOutputImageCharges(c, &usage, meta)
+	applyOutputAudioCharges(c, &usage, meta)
+	applyOutputVideoCharges(c, &usage, meta)
 	tooling.ApplyBuiltinToolCharges(c, &usage, meta, channelRecord, requestAdaptor)
 
 	// post-consume quota
 	quotaId := c.GetInt(ctxkey.Id)
 	requestId := c.GetString(ctxkey.RequestId)
 
-	graceful.GoCritical(gmw.BackgroundCtx(c), "postBilling", func(ctx context.Context) {
-		// Use configurable billing timeout with model-specific adjustments
-		baseBillingTimeout := time.Duration(config.BillingTimeoutSec) * time.Second
-		billingTimeout := baseBillingTimeout
+	// Mark billing as reconciled since we are guaranteed to run post-billing.
+	// This prevents the deferred billingAuditSafetyNet from firing a false alarm.
+	markBillingReconciled(c)
 
-		ctx, cancel := context.WithTimeout(gmw.BackgroundCtx(c), billingTimeout)
-		defer cancel()
-
-		// Monitor for timeout and log critical errors
-		done := make(chan bool, 1)
-		var quota int64
-
-		go func() {
-			// Attach IDs into context using a lightweight wrapper struct in meta if needed; for now,
-			// we keep postConsumeResponseAPIQuota signature and rely on it to read IDs from outer scope.
-			quota = postConsumeResponseAPIQuota(ctx, usage, meta, responseAPIRequest, preConsumedQuota, modelRatio, groupRatio, channelCompletionRatio)
-
-			// Reconcile request cost with final quota (override provisional pre-consumed value)
-			if requestId == "" {
-				lg.Warn("request id missing when finalizing user request cost",
-					zap.Int("user_id", quotaId))
-			} else if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, quota); err != nil {
-				lg.Error("update user request cost failed", zap.Error(err), zap.String("request_id", requestId))
-			}
-			done <- true
-		}()
-
-		select {
-		case <-done:
-			// Billing completed successfully
-		case <-ctx.Done():
-			if ctx.Err() == context.DeadlineExceeded {
-				estimatedQuota := float64(usage.PromptTokens+usage.CompletionTokens) * ratio
-				elapsedTime := time.Since(meta.StartTime)
-
-				lg.Error("CRITICAL BILLING TIMEOUT",
-					zap.String("model", responseAPIRequest.Model),
-					zap.String("requestId", requestId),
-					zap.Int("userId", meta.UserId),
-					zap.Int64("estimatedQuota", int64(estimatedQuota)),
-					zap.Duration("elapsedTime", elapsedTime))
-
-				// Record billing timeout in metrics
-				metrics.GlobalRecorder.RecordBillingTimeout(meta.UserId, meta.ChannelId, responseAPIRequest.Model, estimatedQuota, elapsedTime)
-
-				// TODO: Implement dead letter queue or retry mechanism for failed billing
-			}
+	// detachForBilling hands the goroutine a non-cancelled, c-free context that also
+	// carries a snapshot of the request's billing identifiers (request id, provisional
+	// log id, trace id, tool summary). postConsumeResponseAPIQuota reads those from the
+	// snapshot, so it never dereferences c after gin recycles it.
+	runPostBillingWithTimeout(detachForBilling(c), "postBilling", lg, postBillingTimeoutInfo{
+		userID:              meta.UserId,
+		channelID:           meta.ChannelId,
+		model:               responseAPIRequest.Model,
+		requestID:           requestId,
+		startTime:           meta.StartTime,
+		estimatedQuota:      func() float64 { return float64(usage.PromptTokens+usage.CompletionTokens) * ratio },
+		guardTimeoutLog:     func() bool { return true },
+		logMessage:          "CRITICAL BILLING TIMEOUT",
+		includeElapsedField: true,
+	}, func(ctx context.Context) {
+		quota := postConsumeResponseAPIQuota(ctx, usage, meta, responseAPIRequest, preConsumedQuota, modelRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio)
+		// Reconcile request cost with final quota (override provisional pre-consumed value)
+		if requestId == "" {
+			lg.Warn("request id missing when finalizing user request cost")
+		} else if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, quota); err != nil {
+			lg.Error("update user request cost failed", zap.Error(err), zap.String("request_id", requestId))
 		}
 	})
 

@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document describes the implementation of conversion from Response API format back to ChatCompletion format in the OpenAI adaptor. This ensures that when the system converts ChatCompletion requests to Response API format for upstream processing, the responses are converted back to the familiar ChatCompletion format before being returned to users.
+This document describes the implementation of conversion from Response API format back to ChatCompletion format in the OpenAI adaptor. This ensures that when the system converts ChatCompletion requests to Response API format for upstream processing, the responses are converted back to the familiar ChatCompletion format before being returned to users. The conversion covers the current request/response envelope; it does not create OpenAI-managed state for Chat Completions callers because they do not have `previous_response_id` or `conversation` handles.
 
 ## Implementation Summary
 
@@ -22,6 +22,7 @@ This document describes the implementation of conversion from Response API forma
 ### Request Flow
 
 1. **Request Processing** (`adaptor.go:112-122`)
+
    ```go
    if relayMode == relaymode.ChatCompletions {
        // Convert to Response API format
@@ -35,6 +36,7 @@ This document describes the implementation of conversion from Response API forma
    ```
 
 2. **Response Detection** (`adaptor.go:233-249`)
+
    ```go
    case relaymode.ChatCompletions:
        // Check if we need to convert Response API response back
@@ -84,11 +86,13 @@ type OutputItem struct {
 ```
 
 **Supported Output Item Types:**
+
 - `"message"` - Regular assistant messages with text content
 - `"reasoning"` - Reasoning/thinking content (for reasoning models)
 - `"function_call"` - Function calls with call ID, name, and arguments
 
 #### Response API Response Format
+
 ```json
 {
   "id": "resp_123",
@@ -120,6 +124,7 @@ type OutputItem struct {
 ```
 
 #### ChatCompletion Response Format (Output)
+
 ```json
 {
   "id": "resp_123",
@@ -147,6 +152,7 @@ type OutputItem struct {
 #### Function Calling Response Formats
 
 **Response API Function Call Format:**
+
 ```json
 {
   "id": "resp_123",
@@ -173,6 +179,7 @@ type OutputItem struct {
 ```
 
 **ChatCompletion Function Call Format (Output):**
+
 ```json
 {
   "id": "resp_123",
@@ -209,14 +216,15 @@ type OutputItem struct {
 
 ### Status Mapping
 
-| Response API Status | ChatCompletion finish_reason | Notes |
-|-------------------|------------------------------|-------|
-| `completed`       | `stop` or `tool_calls`       | `tool_calls` when function calls present |
-| `failed`          | `stop`                       | |
-| `incomplete`      | `length`                     | |
-| `cancelled`       | `stop`                       | |
+| Response API Status | ChatCompletion finish_reason | Notes                                    |
+| ------------------- | ---------------------------- | ---------------------------------------- |
+| `completed`         | `stop` or `tool_calls`       | `tool_calls` when function calls present |
+| `failed`            | `stop`                       |                                          |
+| `incomplete`        | `length`                     |                                          |
+| `cancelled`         | `stop`                       |                                          |
 
 **Function Call Detection:**
+
 - When output contains items with `type: "function_call"`, the finish reason is set to `tool_calls`
 - Function calls are converted to `tool_calls` array in the message
 - Both regular messages and function calls can be present in the same response
@@ -283,6 +291,7 @@ Comprehensive test suite added to `response_model_test.go`:
 - Function call mapping verification
 
 All existing tests continue to pass, ensuring no regressions. The function calling tests verify:
+
 - Proper conversion of `function_call` output items to `tool_calls`
 - Correct mapping of call ID, function name, and arguments
 - Appropriate finish reason setting (`tool_calls` vs `stop`)
@@ -299,4 +308,4 @@ The conversion is transparent to users. When a ChatCompletion request is made:
 5. Converts Response API response back to ChatCompletion format (preserving function calls)
 6. Returns familiar ChatCompletion format to user
 
-This ensures backward compatibility while leveraging the new Response API capabilities. Function calling is fully supported - tools defined in ChatCompletion requests are preserved through the conversion, and function calls in Response API responses are properly converted back to `tool_calls` in the ChatCompletion format.
+This ensures backward compatibility while leveraging Response API capabilities that are visible in the current request/response exchange. Server-side continuation features remain native Responses features; function calling is fully supported because tools defined in ChatCompletion requests are preserved through the conversion, and function calls in Response API responses are properly converted back to `tool_calls` in the ChatCompletion format.

@@ -2,7 +2,6 @@ package controller
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"net/http"
 
@@ -11,14 +10,12 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/model"
 )
 
-const (
-	debugLogBodyLimit        = 4096
-	debugLogTruncationSuffix = "...[truncated]"
-)
+const debugLogBodyLimit = common.DefaultLogBodyLimit
 
 // DebugResponseWriter wraps gin.ResponseWriter and captures a preview of the outbound body for debug logging.
 type DebugResponseWriter struct {
@@ -80,7 +77,7 @@ func EnsureDebugResponseWriter(c *gin.Context) *DebugResponseWriter {
 			return existing
 		}
 	}
-	wrapper := newDebugResponseWriter(c.Writer, debugLogBodyLimit)
+	wrapper := newDebugResponseWriter(c.Writer, 0)
 	c.Writer = wrapper
 	c.Set(ctxkey.DebugResponseWriter, wrapper)
 	return wrapper
@@ -98,32 +95,17 @@ func LogClientResponse(c *gin.Context, message string) {
 		zap.String("url", c.Request.URL.String()),
 	}
 	if drw != nil {
-		preview, truncated, total := drw.Snapshot()
+		_, _, total := drw.Snapshot()
 		fields = append(fields,
 			zap.Int("body_bytes", total),
-			zap.Bool("body_truncated", truncated),
-			zap.ByteString("body_preview", preview),
+			zap.Bool("body_logging_suppressed", true),
 		)
 	}
 	lg.Debug(message, fields...)
 }
 
 func logClientRequestPayload(c *gin.Context, label string) error {
-	lg := gmw.GetLogger(c)
-	body, err := common.GetRequestBody(c)
-	if err != nil {
-		return err
-	}
-	preview, truncated := sanitizeRequestBodyForLogging(body, debugLogBodyLimit)
-	lg.Debug("client request received",
-		zap.String("label", label),
-		zap.String("method", c.Request.Method),
-		zap.String("url", c.Request.URL.String()),
-		zap.Int("body_bytes", len(body)),
-		zap.Bool("body_truncated", truncated),
-		zap.ByteString("body_preview", preview),
-	)
-	return nil
+	return common.LogClientRequestPayload(c, label, debugLogBodyLimit)
 }
 
 func logUpstreamResponseFromCapture(lg glog.Logger, resp *http.Response, capture *loggingReadCloser, label string) {
@@ -133,20 +115,19 @@ func logUpstreamResponseFromCapture(lg glog.Logger, resp *http.Response, capture
 		)
 		return
 	}
-	preview, truncated, total := capture.Snapshot()
+	_, _, total := capture.Snapshot()
 	fields := make([]zap.Field, 0, 7)
 	fields = append(fields,
 		zap.String("label", label),
 		zap.Int("status_code", resp.StatusCode),
 		zap.String("content_type", resp.Header.Get("Content-Type")),
-		zap.Bool("body_truncated", truncated),
-		zap.ByteString("body_preview", preview),
+		zap.Bool("body_logging_suppressed", true),
 		zap.Int("body_bytes", total),
 	)
 	if resp.Request != nil {
 		fields = append(fields,
 			zap.String("method", resp.Request.Method),
-			zap.String("url", resp.Request.URL.String()),
+			zap.String("url", model.SanitizeLogUpstreamEndpoint(resp.Request.URL.String())),
 		)
 	}
 	lg.Debug("upstream response received", fields...)
@@ -159,19 +140,17 @@ func logUpstreamResponseFromBytes(lg glog.Logger, resp *http.Response, body []by
 		)
 		return
 	}
-	preview, truncated := truncateBytes(body, debugLogBodyLimit)
 	fields := []zap.Field{
 		zap.String("label", label),
 		zap.Int("status_code", resp.StatusCode),
 		zap.String("content_type", resp.Header.Get("Content-Type")),
 		zap.Int("body_bytes", len(body)),
-		zap.Bool("body_truncated", truncated),
-		zap.ByteString("body_preview", preview),
+		zap.Bool("body_logging_suppressed", true),
 	}
 	if resp.Request != nil {
 		fields = append(fields,
 			zap.String("method", resp.Request.Method),
-			zap.String("url", resp.Request.URL.String()),
+			zap.String("url", model.SanitizeLogUpstreamEndpoint(resp.Request.URL.String())),
 		)
 	}
 	lg.Debug("upstream response received", fields...)
@@ -185,89 +164,9 @@ func truncateBytes(input []byte, limit int) ([]byte, bool) {
 }
 
 // sanitizeRequestBodyForLogging ensures logged payload values do not exceed the limit by
-// recursively truncating oversized string fields within JSON bodies. Non-JSON payloads
-// fall back to simple byte truncation.
+// redacting base64 data and truncating oversized fields.
 func sanitizeRequestBodyForLogging(body []byte, limit int) ([]byte, bool) {
-	if limit <= 0 {
-		return body, false
-	}
-
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
-		var payload any
-		if err := json.Unmarshal(body, &payload); err == nil {
-			sanitized := sanitizeJSONValue(payload, limit)
-			if sanitizedBytes, err := json.Marshal(sanitized); err == nil {
-				truncated := len(sanitizedBytes) > limit
-				if truncated {
-					sanitizedBytes = truncateWithSuffix(sanitizedBytes, limit)
-				}
-				return sanitizedBytes, truncated
-			}
-		}
-	}
-
-	return truncateBytes(body, limit)
-}
-
-// sanitizeJSONValue walks arbitrary JSON data and truncates string leaves that exceed the limit.
-func sanitizeJSONValue(value any, limit int) any {
-	switch v := value.(type) {
-	case map[string]any:
-		sanitized := make(map[string]any, len(v))
-		for key, inner := range v {
-			sanitized[key] = sanitizeJSONValue(inner, limit)
-		}
-		return sanitized
-	case []any:
-		sanitized := make([]any, len(v))
-		for i, inner := range v {
-			sanitized[i] = sanitizeJSONValue(inner, limit)
-		}
-		return sanitized
-	case string:
-		if len(v) <= limit {
-			return v
-		}
-		return truncateStringWithSuffix(v, limit)
-	default:
-		return v
-	}
-}
-
-// truncateStringWithSuffix truncates a string to the limit and appends a suffix indicating truncation.
-func truncateStringWithSuffix(value string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
-
-	if len(value) <= limit {
-		return value
-	}
-
-	if limit <= len(debugLogTruncationSuffix) {
-		return debugLogTruncationSuffix[:limit]
-	}
-
-	headLen := limit - len(debugLogTruncationSuffix)
-	return value[:headLen] + debugLogTruncationSuffix
-}
-
-// truncateWithSuffix truncates byte slices and appends the standard truncation suffix.
-func truncateWithSuffix(data []byte, limit int) []byte {
-	if limit <= 0 {
-		return nil
-	}
-
-	suffix := []byte(debugLogTruncationSuffix)
-	if limit <= len(suffix) {
-		return append([]byte{}, suffix[:limit]...)
-	}
-	headLen := limit - len(suffix)
-	truncated := make([]byte, 0, limit)
-	truncated = append(truncated, data[:headLen]...)
-	truncated = append(truncated, suffix...)
-	return truncated
+	return common.SanitizePayloadForLogging(body, limit)
 }
 
 type loggingReadCloser struct {
@@ -309,7 +208,7 @@ func wrapUpstreamResponse(resp *http.Response) *loggingReadCloser {
 	if resp == nil || resp.Body == nil {
 		return nil
 	}
-	capture := newLoggingReadCloser(resp.Body, debugLogBodyLimit)
+	capture := newLoggingReadCloser(resp.Body, 0)
 	resp.Body = capture
 	return capture
 }

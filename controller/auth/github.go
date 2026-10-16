@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/Laisky/errors/v2"
@@ -16,10 +15,11 @@ import (
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/random"
-	"github.com/songquanpeng/one-api/controller"
-	"github.com/songquanpeng/one-api/model"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/common/random"
+	"github.com/Laisky/one-api/controller"
+	"github.com/Laisky/one-api/model"
 )
 
 type GitHubOAuthResponse struct {
@@ -93,15 +93,14 @@ func getGitHubUserInfoByCode(ctx context.Context, code string) (*GitHubUser, err
 	return &githubUser, nil
 }
 
+// GitHubOAuth handles the GitHub OAuth callback. After the session state check
+// it binds the GitHub login to the signed-in account, or signs in (provisioning
+// when registration is open) the linked account, requiring its TOTP code
+// through controller.CompleteOAuthLogin when 2FA is enabled.
 func GitHubOAuth(c *gin.Context) {
 	ctx := gmw.Ctx(c)
 	session := sessions.Default(c)
-	state := c.Query("state")
-	if state == "" || session.Get("oauth_state") == nil || state != session.Get("oauth_state").(string) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"success": false,
-			"message": "state is empty or not same",
-		})
+	if !validateOAuthState(c, "github") {
 		return
 	}
 	username := session.Get("username")
@@ -111,19 +110,13 @@ func GitHubOAuth(c *gin.Context) {
 	}
 
 	if !config.GitHubOAuthEnabled {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "The administrator did not turn on login and registration via GitHub",
-		})
+		helper.RespondError(c, errors.New("The administrator did not turn on login and registration via GitHub"))
 		return
 	}
 	code := c.Query("code")
 	githubUser, err := getGitHubUserInfoByCode(ctx, code)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		helper.RespondError(c, err)
 		return
 	}
 	user := model.User{
@@ -132,15 +125,12 @@ func GitHubOAuth(c *gin.Context) {
 	if model.IsGitHubIdAlreadyTaken(user.GitHubId) {
 		err := user.FillUserByGitHubId()
 		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": err.Error(),
-			})
+			helper.RespondError(c, err)
 			return
 		}
 	} else {
 		if config.RegisterEnabled {
-			user.Username = "github_" + strconv.Itoa(model.GetMaxUserId()+1)
+			user.Username = defaultOAuthUsername("github")
 			if githubUser.Name != "" {
 				user.DisplayName = githubUser.Name
 			} else {
@@ -151,96 +141,61 @@ func GitHubOAuth(c *gin.Context) {
 			user.Status = model.UserStatusEnabled
 
 			if err := user.Insert(ctx, 0); err != nil {
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
+				if controller.IsUsernameAlreadyTakenError(err) {
+					controller.RespondUsernameAlreadyExists(c)
+					return
+				}
+				helper.RespondError(c, err)
 				return
 			}
 		} else {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": "The administrator has turned off new user registration",
-			})
+			helper.RespondError(c, errors.New("The administrator has turned off new user registration"))
 			return
 		}
 	}
 
 	if user.Status != model.UserStatusEnabled {
-		c.JSON(http.StatusOK, gin.H{
-			"message": "User has been banned",
-			"success": false,
-		})
+		helper.RespondError(c, errors.New("User has been banned"))
 		return
 	}
-	controller.SetupLogin(&user, c)
+	controller.CompleteOAuthLogin(&user, c)
 }
 
+// GitHubBind attaches the GitHub login resolved from the callback code to the
+// account of the current dashboard session. The account must pass the
+// dashboard checks before GitHub is contacted, and only the github_id column
+// is written. It returns no value and always writes a response.
 func GitHubBind(c *gin.Context) {
 	if !config.GitHubOAuthEnabled {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "The administrator did not turn on login and registration via GitHub",
-		})
+		helper.RespondError(c, errors.New("The administrator did not turn on login and registration via GitHub"))
 		return
 	}
-	code := c.Query("code")
-	githubUser, err := getGitHubUserInfoByCode(gmw.Ctx(c), code)
+	userID, ok := resolveBindingUserID(c)
+	if !ok {
+		return
+	}
+	githubUser, err := getGitHubUserInfoByCode(gmw.Ctx(c), c.Query("code"))
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		helper.RespondError(c, err)
 		return
 	}
-	user := model.User{
-		GitHubId: githubUser.Login,
-	}
-	if model.IsGitHubIdAlreadyTaken(user.GitHubId) {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "The GitHub account has been bound",
-		})
+	if model.IsGitHubIdAlreadyTaken(githubUser.Login) {
+		helper.RespondError(c, errors.New("The GitHub account has been bound"))
 		return
 	}
-	session := sessions.Default(c)
-	id := session.Get("id")
-	// id := c.GetInt("id")  // critical bug!
-	user.Id = id.(int)
-	err = user.FillUserById()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	user.GitHubId = githubUser.Login
-	err = user.Update(false)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "bind",
-	})
-	return
+	bindOAuthIdentity(c, userID, model.OAuthIdentityGitHub, githubUser.Login, "bind")
 }
 
+// GenerateOAuthCode issues a fresh OAuth state, stores it in the session and
+// returns it. The route is guarded against cross-site navigations so a hostile
+// page cannot replace the state of an in-progress login.
 func GenerateOAuthCode(c *gin.Context) {
 	session := sessions.Default(c)
 	state := random.GetRandomString(12)
 	session.Set("oauth_state", state)
 	err := session.Save()
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		helper.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

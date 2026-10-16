@@ -11,44 +11,125 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common/client"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay/meta"
+	"github.com/Laisky/one-api/common/client"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/identity"
+	"github.com/Laisky/one-api/common/tracing"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay/meta"
 )
 
 const (
 	extraRequestHeaderPrefix = "X-"
-	requestPreviewLimit      = 4096
+	channelAPIKeyPlaceholder = "{{key}}"
 )
 
+// RedirectPolicyAdaptor optionally constrains redirects for one provider without
+// mutating the shared HTTP client. CheckRedirect has net/http.Client semantics.
+type RedirectPolicyAdaptor interface {
+	CheckRedirect(req *http.Request, via []*http.Request) error
+}
+
+// SetupCommonRequestHeader copies shared downstream headers into the upstream
+// request before provider-specific and channel-specific headers are applied.
+// Parameters: c is the incoming Gin context, req is the outbound upstream
+// request, and meta carries stream state. Return value: none.
 func SetupCommonRequestHeader(c *gin.Context, req *http.Request, meta *meta.Meta) {
-	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-	req.Header.Set("Accept", c.Request.Header.Get("Accept"))
-	for key, values := range c.Request.Header {
+	clientHeaders := ForwardableRequestHeaders(c.Request.Header)
+	req.Header.Set("Content-Type", clientHeaders.Get("Content-Type"))
+	req.Header.Set("Accept", clientHeaders.Get("Accept"))
+	for key, values := range clientHeaders {
 		if strings.HasPrefix(key, extraRequestHeaderPrefix) {
 			for _, value := range values {
 				req.Header.Add(key, value)
 			}
 		}
 	}
-	if meta.IsStream && c.Request.Header.Get("Accept") == "" {
+	if meta.IsStream && clientHeaders.Get("Accept") == "" {
 		req.Header.Set("Accept", "text/event-stream")
 	}
 }
 
+// applyChannelCustomHeaders overlays channel-configured upstream headers after
+// client headers and provider defaults have been populated. Parameters: req is
+// the outbound upstream request, and meta carries channel configuration and API
+// key material. Return value: an error when a configured header name is invalid.
+func applyChannelCustomHeaders(req *http.Request, meta *meta.Meta) error {
+	if req == nil || meta == nil || len(meta.Config.CustomHeaders) == 0 {
+		return nil
+	}
+
+	for rawName, rawValue := range meta.Config.CustomHeaders {
+		name := strings.TrimSpace(rawName)
+		if name == "" {
+			continue
+		}
+		if !isValidCustomHeaderName(name) {
+			return errors.Errorf("invalid custom header name %q", name)
+		}
+		req.Header.Set(name, expandChannelCustomHeaderValue(rawValue, meta.APIKey))
+	}
+
+	return nil
+}
+
+// expandChannelCustomHeaderValue replaces the channel API-key placeholder in a
+// configured header value. Parameters: value is the stored template, and apiKey
+// is the selected channel credential. Return value: the rendered header value.
+func expandChannelCustomHeaderValue(value string, apiKey string) string {
+	return strings.ReplaceAll(value, channelAPIKeyPlaceholder, apiKey)
+}
+
+// isValidCustomHeaderName reports whether name is a conservative HTTP header
+// field-name token. Parameters: name is the administrator-provided header key.
+// Return value: true when the key is safe to pass to net/http.
+func isValidCustomHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+			continue
+		case r >= 'A' && r <= 'Z':
+			continue
+		case r >= '0' && r <= '9':
+			continue
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// DoRequestHelper validates REST transport compatibility before preparing and sending an upstream REST request.
+// Parameters: a is the provider, c is the request context, meta carries routing metadata,
+// and requestBody contains the payload. Returns: the response or a wrapped error.
 func DoRequestHelper(a Adaptor, c *gin.Context, meta *meta.Meta, requestBody io.Reader) (*http.Response, error) {
+	if validator, ok := a.(RequestPricingValidator); ok {
+		if err := validator.ValidateRequestPricing(c, meta); err != nil {
+			return nil, errors.Wrap(err, "validate request pricing")
+		}
+	}
+	if err := ValidateRESTModelTransport(meta); err != nil {
+		return nil, errors.Wrap(err, "validate model transport")
+	}
 	fullRequestURL, err := a.GetRequestURL(meta)
 	if err != nil {
 		return nil, errors.Wrap(err, "get request url failed")
 	}
+	if meta != nil {
+		// Honor an administrator-configured per-endpoint upstream URL override.
+		// When set, it fully replaces the adaptor-computed URL for this endpoint.
+		if override := meta.UpstreamEndpointURLOverride(); override != "" {
+			fullRequestURL = override
+		}
+		meta.UpstreamRequestURL = fullRequestURL
+	}
 
-	var (
-		preview   []byte
-		truncated bool
-		bodySize  = -1
-	)
+	bodySize := -1
 	if requestBody != nil {
 		if sized, ok := requestBody.(interface{ Len() int }); ok {
 			bodySize = sized.Len()
@@ -64,18 +145,6 @@ func DoRequestHelper(a Adaptor, c *gin.Context, meta *meta.Meta, requestBody io.
 				}
 			}
 			_, _ = seeker.Seek(currentPos, io.SeekStart)
-			buf := make([]byte, requestPreviewLimit+1)
-			n, err := seeker.Read(buf)
-			if err != nil && err != io.EOF {
-				n = 0
-			}
-			if n > requestPreviewLimit {
-				preview = append([]byte(nil), buf[:requestPreviewLimit]...)
-				truncated = true
-			} else {
-				preview = append([]byte(nil), buf[:n]...)
-				truncated = false
-			}
 			_, _ = seeker.Seek(currentPos, io.SeekStart)
 		}
 	}
@@ -83,7 +152,7 @@ func DoRequestHelper(a Adaptor, c *gin.Context, meta *meta.Meta, requestBody io.
 	req, err := gutils.NewReusableRequest(gmw.Ctx(c),
 		c.Request.Method, fullRequestURL, requestBody)
 	if err != nil {
-		return nil, errors.Wrap(err, "new request failed")
+		return nil, errors.Wrap(SanitizeRequestURLError(err), "new request failed")
 	}
 
 	req.Header.Set("Content-Type", c.GetString(ctxkey.ContentType))
@@ -92,24 +161,44 @@ func DoRequestHelper(a Adaptor, c *gin.Context, meta *meta.Meta, requestBody io.
 	if err != nil {
 		return nil, errors.Wrap(err, "setup request header failed")
 	}
+	if err = applyChannelCustomHeaders(req, meta); err != nil {
+		return nil, errors.Wrap(err, "apply channel custom headers")
+	}
 
-	// Prepare tagged logger and propagate to context
+	// Sanitize diagnostics only: dispatch and metadata still need the original
+	// query values. Sanitize the bound logger as well as each explicit URL field.
+	logRequestURL := model.SanitizeLogUpstreamEndpoint(fullRequestURL)
+
+	// Prepare tagged logger and propagate to context.
+	// The request-scoped logger is already bound with the full user/token/channel
+	// identity (id + uuid + name) by the auth and distributor middlewares, so only
+	// the non-identity fields are added here. "adaptor" is the upstream provider
+	// implementation name (e.g. "aws", "zhipu"), which is distinct from the
+	// operator-chosen "channel_name" carried by the bound logger.
 	lg := gmw.GetLogger(c).With(
-		zap.String("url", fullRequestURL),
-		zap.Int("channelId", meta.ChannelId),
-		zap.Int("userId", meta.UserId),
+		zap.String("url", logRequestURL),
+		zap.String("adaptor", a.GetChannelName()),
 		zap.String("model", meta.ActualModelName),
-		zap.String("channelName", a.GetChannelName()),
 	)
 	ctx := gmw.Ctx(c)
 	ctx = gmw.SetLogger(ctx, lg)
 
+	// Reject cancellation before attributing a possible upstream write. A custom
+	// transport may ignore the context once invoked, so Client.Do must not run.
+	// Existing forwarding evidence from earlier work remains untouched.
+	if err = req.Context().Err(); err != nil {
+		if req.Body != nil {
+			err = errors.Join(err, req.Body.Close())
+		}
+		lg.Debug("request cancelled before upstream dispatch")
+		return nil, errors.Wrap(err, "request cancelled before upstream dispatch")
+	}
+
 	// Log upstream request for billing tracking
 	fields := []zap.Field{
 		zap.String("method", req.Method),
-		zap.String("url", fullRequestURL),
-		zap.Bool("body_truncated", truncated),
-		zap.ByteString("body_preview", preview),
+		zap.String("url", logRequestURL),
+		zap.Bool("body_logging_suppressed", true),
 	}
 	if bodySize >= 0 {
 		fields = append(fields, zap.Int("body_bytes", bodySize))
@@ -118,26 +207,42 @@ func DoRequestHelper(a Adaptor, c *gin.Context, meta *meta.Meta, requestBody io.
 
 	// Optionally: Record when request is forwarded to upstream (non-standard event)
 	tracing.RecordTraceTimestamp(c, model.TimestampRequestForwarded)
+	c.Set(ctxkey.UpstreamRequestPossiblyForwarded, true)
 
-	resp, err := DoRequest(c, req)
+	var redirectPolicy func(*http.Request, []*http.Request) error
+	if provider, ok := a.(RedirectPolicyAdaptor); ok {
+		redirectPolicy = provider.CheckRedirect
+	}
+	resp, err := doRequestWithRedirectPolicy(c, req, redirectPolicy)
 	if err != nil {
 		// Return error without logging - let the calling ErrorWrapper function handle logging
-		// This prevents duplicate logging when ErrorWrapper also logs the error
-		return nil, errors.Wrapf(err, "upstream request failed for channel %s (id: %d)", a.GetChannelName(), meta.ChannelId)
+		// This prevents duplicate logging when the ErrorWrapper function handles the error
+		return nil, identity.Tag(
+			errors.Wrapf(err, "upstream request failed for channel %s (id: %d)", a.GetChannelName(), meta.ChannelId),
+			meta.Identity().Channel)
 	}
 	// Add debug log for non-200 statuses to help diagnose model mapping issues
 	if resp != nil && resp.StatusCode >= 400 {
 		lg.Debug("upstream returned error status",
 			zap.Int("status", resp.StatusCode),
 			zap.String("model", meta.ActualModelName),
-			zap.String("url", fullRequestURL),
+			zap.String("url", logRequestURL),
 		)
 	}
 
 	return resp, nil
 }
 
+// DoRequest sends req using the shared client and its existing redirect policy.
+// It returns the upstream response or a wrapped transport error.
 func DoRequest(c *gin.Context, req *http.Request) (*http.Response, error) {
+	return doRequestWithRedirectPolicy(c, req, nil)
+}
+
+// doRequestWithRedirectPolicy optionally overrides redirects on a client copy,
+// retaining its transport, connection pool and timeout. Other providers' shared
+// client configuration remains unchanged, including under concurrent requests.
+func doRequestWithRedirectPolicy(c *gin.Context, req *http.Request, redirectPolicy func(*http.Request, []*http.Request) error) (*http.Response, error) {
 	// keep logger from context if available
 	httpClient := client.HTTPClient
 	if httpClient == nil {
@@ -147,9 +252,14 @@ func DoRequest(c *gin.Context, req *http.Request) (*http.Response, error) {
 			httpClient = http.DefaultClient
 		}
 	}
+	if redirectPolicy != nil {
+		localClient := *httpClient
+		localClient.CheckRedirect = redirectPolicy
+		httpClient = &localClient
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, errors.Wrap(err, "perform upstream request")
+		return nil, errors.Wrap(SanitizeRequestURLError(err), "perform upstream request")
 	}
 	if resp == nil {
 		return nil, errors.New("resp is nil")

@@ -1,23 +1,26 @@
 package baichuan
 
 import (
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/billing/ratio"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/billing/ratio"
 )
 
-// ModelRatios contains all supported models and their pricing ratios
-// Model list is derived from the keys of this map, eliminating redundancy
-var ModelRatios = map[string]adaptor.ModelConfig{
-	// Baichuan Models - Based on https://platform.baichuan-ai.com/price
-	"Baichuan2-Turbo":         {Ratio: 0.008 * ratio.MilliTokensRmb, CompletionRatio: 1},
-	"Baichuan2-Turbo-192k":    {Ratio: 0.016 * ratio.MilliTokensRmb, CompletionRatio: 1},
-	"Baichuan2-53B":           {Ratio: 0.02 * ratio.MilliTokensRmb, CompletionRatio: 1},
-	"Baichuan-Text-Embedding": {Ratio: 0.002 * ratio.MilliTokensRmb, CompletionRatio: 1}, // Estimated pricing
-}
+// Model definitions are production Go code: edit the relevant models_*.go file.
+// These defaults preserve the effective configuration at a8782e3dc0dad7704acb0d008e7d30a26096338d.
+// Provider-specific prices, unknown fields, and retained historical IDs remain distinct.
+// Source: https://platform.baichuan-ai.com/prices
+// ModelRatios contains each provider model exactly once, with no patch overlays.
+var ModelRatios = adaptor.JoinModelCatalogs(
+	baichuanModels(),
+)
 
-// ModelList derived from ModelRatios for backward compatibility
+// ModelList retains the existing channel discovery interface.
 var ModelList = adaptor.GetModelListFromPricing(ModelRatios)
 
-// baichuanToolingDefaults documents that Baichuan's public console does not expose tool billing without authentication (retrieved 2025-11-12).
-// Source: https://r.jina.ai/https://platform.baichuan-ai.com/price (returns 404)
+// BaichuanToolingDefaults retains this provider's separately metered tool defaults.
 var BaichuanToolingDefaults = adaptor.ChannelToolConfig{}
+
+// nativeRate converts a CNY per-million input-unit price into billing ratios.
+// It accepts the published amount and returns the existing float64 calculation,
+// preserving established rounding for token and character fallback tariffs.
+func nativeRate(amount float64) float64 { return amount * ratio.MilliTokensRmb }

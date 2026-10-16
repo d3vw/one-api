@@ -5,9 +5,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay/channeltype"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay/channeltype"
+	metalib "github.com/Laisky/one-api/relay/meta"
 )
 
 func TestSupportsNativeResponseAPIOpenAICompatible(t *testing.T) {
@@ -22,11 +22,12 @@ func TestSupportsNativeResponseAPIOpenAICompatible(t *testing.T) {
 	require.False(t, supportsNativeResponseAPI(metaInfo))
 }
 
-func TestSupportsNativeResponseAPIDeepSeekForcesFallback(t *testing.T) {
+func TestSupportsNativeResponseAPIDeepSeekContractForcesFallback(t *testing.T) {
 	t.Parallel()
 	metaInfo := &metalib.Meta{
 		ChannelType:     channeltype.OpenAICompatible,
 		Config:          model.ChannelConfig{APIFormat: channeltype.OpenAICompatibleAPIFormatResponse},
+		BaseURL:         "https://api.deepseek.com/v1",
 		ActualModelName: "deepseek-chat",
 	}
 	require.False(t, supportsNativeResponseAPI(metaInfo))
@@ -34,6 +35,41 @@ func TestSupportsNativeResponseAPIDeepSeekForcesFallback(t *testing.T) {
 	metaInfo.ActualModelName = ""
 	metaInfo.OriginModelName = "DeepSeek-Coder"
 	require.False(t, supportsNativeResponseAPI(metaInfo))
+}
+
+// TestSupportsNativeResponseAPIDeepSeekV4 verifies that all current DeepSeek
+// V4 models use the native Responses API for plaintext reasoning preservation.
+// Parameters: t is the testing handle used for assertions and test lifecycle control.
+// Returns: nothing; the test fails through t when a current model is routed through fallback.
+func TestSupportsNativeResponseAPIDeepSeekV4(t *testing.T) {
+	t.Parallel()
+
+	for _, channelType := range []int{channeltype.DeepSeek, channeltype.OpenAICompatible} {
+		for _, modelName := range []string{
+			"deepseek-v4-flash",
+			"deepseek-v4-flash-vision-exp",
+			"deepseek-v4-pro",
+		} {
+			metaInfo := &metalib.Meta{
+				ChannelType:     channelType,
+				Config:          model.ChannelConfig{APIFormat: channeltype.OpenAICompatibleAPIFormatResponse},
+				BaseURL:         "https://api.deepseek.com/v1",
+				ActualModelName: modelName,
+			}
+			require.True(t, supportsNativeResponseAPI(metaInfo), "channel type %d must preserve native Responses state for %s", channelType, modelName)
+		}
+	}
+}
+
+func TestSupportsNativeResponseAPIDeepSeekModelOnNeutralProxyUsesConfiguredFormat(t *testing.T) {
+	t.Parallel()
+	metaInfo := &metalib.Meta{
+		ChannelType:     channeltype.OpenAICompatible,
+		Config:          model.ChannelConfig{APIFormat: channeltype.OpenAICompatibleAPIFormatResponse},
+		BaseURL:         "https://proxy.example.com/v1",
+		ActualModelName: "deepseek-chat",
+	}
+	require.True(t, supportsNativeResponseAPI(metaInfo))
 }
 
 func TestSupportsNativeResponseAPIAzureGpt5(t *testing.T) {

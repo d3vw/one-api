@@ -38,7 +38,7 @@ var ChannelBaseURLConfigs = []ChannelBaseURLConfig{
 	{URL: "https://generativelanguage.googleapis.com", Editable: false},                // 24 Gemini
 	{URL: "https://api.moonshot.cn", Editable: false},                                  // 25 Moonshot
 	{URL: "https://api.baichuan-ai.com", Editable: false},                              // 26 Baichuan
-	{URL: "https://api.minimax.chat", Editable: false},                                 // 27 Minimax
+	{URL: "https://api.minimax.chat", Editable: true},                                  // 27 Minimax
 	{URL: "https://api.mistral.ai", Editable: false},                                   // 28 Mistral
 	{URL: "https://api.groq.com/openai", Editable: false},                              // 29 Groq
 	{URL: "http://localhost:11434", Editable: true},                                    // 30 Ollama - often self-hosted
@@ -65,6 +65,16 @@ var ChannelBaseURLConfigs = []ChannelBaseURLConfig{
 	{URL: "https://generativelanguage.googleapis.com/v1beta/openai/", Editable: false}, // 51 GeminiOpenAICompatible
 	{URL: "", Editable: true},                                                          // 52 ClaudeCompatible - user must provide
 	{URL: "https://api.githubcopilot.com", Editable: true},                             // 53 Copilot
+	{URL: "https://api.fireworks.ai/inference", Editable: false},                       // 54 Fireworks
+	{URL: "https://integrate.api.nvidia.com/v1", Editable: true},                       // 55 NVIDIA
+	{URL: "https://api.cerebras.ai/v1", Editable: false},                               // 56 Cerebras
+	{URL: "https://api.deepinfra.com", Editable: false},                                // 57 DeepInfra
+	// Z.AI international GLM platform. The zhipu adaptor appends /api/paas/v4/...,
+	// which reproduces Z.AI's documented paths exactly, so the bare host is correct.
+	{URL: "https://api.z.ai", Editable: false},       // 58 Zai
+	{URL: "https://api.jina.ai", Editable: true},     // 59 Jina
+	{URL: "https://api.typesafe.ai", Editable: true}, // 60 TypeSafe
+	{URL: "https://api.muapi.ai", Editable: true},    // 61 MuAPI
 }
 
 // ChannelBaseURLs provides backward compatibility by returning only the URL strings.

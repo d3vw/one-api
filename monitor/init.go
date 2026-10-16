@@ -4,11 +4,13 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/metrics"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/monitor/otel"
-	"github.com/songquanpeng/one-api/monitor/prometheus"
+	"github.com/Laisky/errors/v2"
+
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/metrics"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/monitor/otel"
+	"github.com/Laisky/one-api/monitor/prometheus"
 )
 
 // InitMonitoring initializes all monitoring components
@@ -24,24 +26,24 @@ func InitMonitoring(version, buildTime, goVersion string, startTime time.Time) e
 	if config.OpenTelemetryEnabled {
 		otelRecorder, err := otel.NewOtelRecorder()
 		if err != nil {
-			return err
+			return errors.Wrap(err, "create OpenTelemetry recorder")
 		}
 		recorders = append(recorders, otelRecorder)
 	}
 
 	if len(recorders) == 0 {
-		metrics.GlobalRecorder = &metrics.NoOpRecorder{}
+		metrics.SetRecorder(&metrics.NoOpRecorder{})
 		return nil
 	}
 
 	if len(recorders) == 1 {
-		metrics.GlobalRecorder = recorders[0]
+		metrics.SetRecorder(recorders[0])
 	} else {
-		metrics.GlobalRecorder = &metrics.MultiRecorder{Recorders: recorders}
+		metrics.SetRecorder(&metrics.MultiRecorder{Recorders: recorders})
 	}
 
 	// Initialize system metrics
-	metrics.GlobalRecorder.InitSystemMetrics(version, buildTime, goVersion, startTime)
+	metrics.Recorder().InitSystemMetrics(version, buildTime, goVersion, startTime)
 
 	// Start background metric collection
 	go collectSystemMetrics()
@@ -102,6 +104,6 @@ func collectDashboardMetrics() {
 		model.DB.Model(&model.User{}).Where("status != ?", model.UserStatusDeleted).Count(&totalUsers)
 		model.DB.Model(&model.User{}).Where("status = ?", model.UserStatusEnabled).Count(&activeUsers)
 
-		metrics.GlobalRecorder.UpdateSiteWideStats(totalQuota, usedQuota, int(totalUsers), int(activeUsers))
+		metrics.Recorder().UpdateSiteWideStats(totalQuota, usedQuota, int(totalUsers), int(activeUsers))
 	}
 }

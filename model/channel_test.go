@@ -24,9 +24,12 @@ func TestChannelSupportsModel(t *testing.T) {
 		assert.True(t, channel.SupportsModel("gpt-4"))
 	})
 
-	t.Run("case insensitive match", func(t *testing.T) {
+	t.Run("case sensitive match", func(t *testing.T) {
 		t.Parallel()
-		assert.True(t, channel.SupportsModel("GPT-4O-MINI"))
+		// Model names are matched case-sensitively (issue #352): a differently
+		// cased request is NOT supported, but the exact casing is.
+		assert.False(t, channel.SupportsModel("GPT-4O-MINI"))
+		assert.True(t, channel.SupportsModel("gpt-4o-mini"))
 	})
 
 	t.Run("unlisted model", func(t *testing.T) {
@@ -44,6 +47,24 @@ func TestChannelSupportsModel(t *testing.T) {
 		t.Parallel()
 		assert.True(t, channel.SupportsModel(""))
 	})
+}
+
+// TestChannelSupportedModelNamesPreserveCaseVariants verifies that routing model
+// identifiers are trimmed and deduplicated by exact value while group names retain
+// their historical case-insensitive deduplication behavior.
+func TestChannelSupportedModelNamesPreserveCaseVariants(t *testing.T) {
+	t.Parallel()
+
+	channel := &Channel{
+		Models: " Foo,foo,Foo, BAR,bar, ",
+		Group:  " Default,default,VIP,vip ",
+	}
+
+	require.Equal(t, []string{"Foo", "foo", "BAR", "bar"}, channel.GetSupportedModelNames())
+	require.Equal(t, []string{"Default", "VIP"}, channel.GetGroupNames())
+	require.True(t, channel.SupportsModel("Foo"))
+	require.True(t, channel.SupportsModel("foo"))
+	require.False(t, channel.SupportsModel("FOO"))
 }
 
 func TestChannel_MigrateModelConfigsToModelPrice(t *testing.T) {
@@ -311,6 +332,44 @@ func TestChannel_GetModelPriceConfigs(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestChannel_GetModelPriceConfigs_PreservesCacheAndTierFields(t *testing.T) {
+	t.Parallel()
+	channel := &Channel{
+		Id: 1,
+		ModelConfigs: stringPtr(`{
+			"claude-4.6-sonnet": {
+				"ratio": 1.543,
+				"completion_ratio": 7.715,
+				"cached_input_ratio": 1.543,
+				"cache_write_5m_ratio": 1.543,
+				"cache_write_1h_ratio": 1.543,
+				"tiers": [
+					{
+						"input_token_threshold": 200000,
+						"ratio": 3.086,
+						"completion_ratio": 11.571,
+						"cached_input_ratio": 3.086,
+						"cache_write_5m_ratio": 3.086,
+						"cache_write_1h_ratio": 3.086
+					}
+				]
+			}
+		}`),
+	}
+
+	configs := channel.GetModelPriceConfigs()
+	require.Contains(t, configs, "claude-4.6-sonnet")
+
+	data, err := json.Marshal(configs["claude-4.6-sonnet"])
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.Contains(t, decoded, "cached_input_ratio")
+	require.Contains(t, decoded, "cache_write_5m_ratio")
+	require.Contains(t, decoded, "cache_write_1h_ratio")
+	require.Contains(t, decoded, "tiers")
 }
 
 func TestChannel_GetModelPriceConfig(t *testing.T) {
@@ -790,6 +849,37 @@ func TestChannel_validateModelPriceConfigs(t *testing.T) {
 			},
 			expectError:   true,
 			errorContains: "must be positive",
+		},
+		{
+			name: "negative cache write ratios are rejected",
+			configs: map[string]ModelConfigLocal{
+				"claude-4.6-sonnet": {
+					Ratio:             1.0,
+					CompletionRatio:   1.0,
+					CacheWrite5mRatio: -1.0,
+					CacheWrite1hRatio: -1.0,
+				},
+			},
+			expectError:   true,
+			errorContains: "negative cache_write_5m_ratio",
+		},
+		{
+			name: "negative tier cache write ratios are rejected",
+			configs: map[string]ModelConfigLocal{
+				"claude-4.6-sonnet": {
+					Ratio:           1.0,
+					CompletionRatio: 1.0,
+					Tiers: []ModelRatioTierLocal{
+						{
+							InputTokenThreshold: 1000,
+							Ratio:               1.1,
+							CacheWrite5mRatio:   -1.0,
+						},
+					},
+				},
+			},
+			expectError:   true,
+			errorContains: "negative tier cache_write_5m_ratio",
 		},
 	}
 

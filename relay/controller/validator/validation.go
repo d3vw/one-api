@@ -6,8 +6,8 @@ import (
 
 	"github.com/Laisky/errors/v2"
 
-	"github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/relaymode"
 )
 
 func ValidateTextRequest(textRequest *model.GeneralOpenAIRequest, relayMode int) error {
@@ -19,6 +19,12 @@ func ValidateTextRequest(textRequest *model.GeneralOpenAIRequest, relayMode int)
 	}
 	if textRequest.MaxTokens < 0 || textRequest.MaxTokens > math.MaxInt32/2 {
 		return errors.New("max_tokens is invalid")
+	}
+	// Two different positive limits have provider-dependent precedence. Reject
+	// ambiguity rather than quoting one limit while forwarding the other.
+	if textRequest.MaxTokens > 0 && textRequest.MaxCompletionTokens != nil &&
+		*textRequest.MaxCompletionTokens > 0 && textRequest.MaxTokens != *textRequest.MaxCompletionTokens {
+		return errors.New("max_tokens and max_completion_tokens must agree when both are positive")
 	}
 	if textRequest.Model == "" {
 		return errors.New("model is required")

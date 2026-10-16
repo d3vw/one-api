@@ -7,53 +7,80 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	openaipayload "github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/apitype"
-	"github.com/songquanpeng/one-api/relay/channeltype"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
+	openaipayload "github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/apitype"
+	"github.com/Laisky/one-api/relay/channeltype"
+	metalib "github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
+)
+
+type thinkingQueryState int
+
+const (
+	thinkingQueryUnspecified thinkingQueryState = iota
+	thinkingQueryDisabled
+	thinkingQueryEnabled
 )
 
 // applyThinkingQueryToChatRequest inspects the thinking query parameter and applies
 // the corresponding reasoning defaults to a chat completion request when the
 // downstream provider supports extended reasoning.
 func applyThinkingQueryToChatRequest(c *gin.Context, request *relaymodel.GeneralOpenAIRequest, meta *metalib.Meta) {
-	if request == nil || !isThinkingQueryTruthy(c) {
+	state := parseThinkingQueryState(c)
+	if request == nil || state == thinkingQueryUnspecified {
 		return
 	}
 
 	modelName := resolveModelName(meta, request.Model)
-	if !supportsThinkingInjection(meta, modelName) {
-		return
+	if state == thinkingQueryEnabled && supportsThinkingInjection(meta, modelName) {
+		ensureReasoningEffort(c, request, modelName, meta)
+		ensureIncludeReasoning(meta, request)
 	}
 
-	ensureReasoningEffort(c, request, modelName)
-	ensureIncludeReasoning(meta, request)
+	ensureVLLMThinkingOverride(c, meta, request, modelName, state)
 }
 
 // applyThinkingQueryToResponseRequest applies reasoning defaults to Response API
 // requests when thinking is enabled via query parameters.
 func applyThinkingQueryToResponseRequest(c *gin.Context, request *openaipayload.ResponseAPIRequest, meta *metalib.Meta) {
-	if request == nil || !isThinkingQueryTruthy(c) {
+	state := parseThinkingQueryState(c)
+	if request == nil || state == thinkingQueryUnspecified {
 		return
 	}
 
 	modelName := resolveModelName(meta, request.Model)
-	if !supportsThinkingInjection(meta, modelName) {
-		return
+	if state == thinkingQueryEnabled && supportsThinkingInjection(meta, modelName) {
+		ensureResponseReasoning(c, request, modelName, meta)
 	}
 
-	ensureResponseReasoning(c, request, modelName)
+	ensureResponseVLLMThinkingOverride(c, meta, request, modelName, state)
 }
 
 // isThinkingQueryTruthy reports whether the thinking query parameter requests
 // auto-enabling reasoning features for the current request context.
 func isThinkingQueryTruthy(c *gin.Context) bool {
+	return parseThinkingQueryState(c) == thinkingQueryEnabled
+}
+
+// parseThinkingQueryState parses the thinking query parameter as a tri-state toggle.
+func parseThinkingQueryState(c *gin.Context) thinkingQueryState {
 	if c == nil {
-		return false
+		return thinkingQueryUnspecified
 	}
 
-	return isTruthy(c.Query("thinking"))
+	value, ok := c.GetQuery("thinking")
+	if !ok {
+		return thinkingQueryUnspecified
+	}
+
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return thinkingQueryEnabled
+	case "0", "false", "no", "off":
+		return thinkingQueryDisabled
+	default:
+		return thinkingQueryUnspecified
+	}
 }
 
 // isTruthy normalizes a string and returns true when it matches a known truthy token.
@@ -64,6 +91,133 @@ func isTruthy(val string) bool {
 	default:
 		return false
 	}
+}
+
+// ensureVLLMThinkingOverride injects Qwen/vLLM thinking overrides through extra_body.
+func ensureVLLMThinkingOverride(c *gin.Context, meta *metalib.Meta, request *relaymodel.GeneralOpenAIRequest, modelName string, state thinkingQueryState) {
+	if request == nil || !shouldApplyVLLMThinkingOverride(c, meta, modelName, state) {
+		return
+	}
+
+	if !ensureExtraBodyChatTemplateThinking(request.ExtraBody) {
+		return
+	}
+	if request.ExtraBody == nil {
+		request.ExtraBody = map[string]any{}
+	}
+	applyEnableThinking(request.ExtraBody, state == thinkingQueryEnabled)
+	if lg := gmw.GetLogger(c); lg != nil {
+		lg.Debug("applied vllm thinking override",
+			zap.String("model", modelName),
+			zap.Bool("enable_thinking", state == thinkingQueryEnabled),
+		)
+	}
+}
+
+// ensureResponseVLLMThinkingOverride injects Qwen/vLLM thinking overrides into Response API extra_body.
+func ensureResponseVLLMThinkingOverride(c *gin.Context, meta *metalib.Meta, request *openaipayload.ResponseAPIRequest, modelName string, state thinkingQueryState) {
+	if request == nil || !shouldApplyVLLMThinkingOverride(c, meta, modelName, state) {
+		return
+	}
+
+	if !ensureExtraBodyChatTemplateThinking(request.ExtraBody) {
+		return
+	}
+	if request.ExtraBody == nil {
+		request.ExtraBody = map[string]any{}
+	}
+	applyEnableThinking(request.ExtraBody, state == thinkingQueryEnabled)
+	if lg := gmw.GetLogger(c); lg != nil {
+		lg.Debug("applied response vllm thinking override",
+			zap.String("model", modelName),
+			zap.Bool("enable_thinking", state == thinkingQueryEnabled),
+		)
+	}
+}
+
+// shouldApplyVLLMThinkingOverride reports whether the current request should receive
+// the vLLM/Qwen chat_template_kwargs thinking toggle and emits debug diagnostics
+// when a matching model is skipped because the provider does not look compatible.
+func shouldApplyVLLMThinkingOverride(c *gin.Context, meta *metalib.Meta, modelName string, state thinkingQueryState) bool {
+	if state == thinkingQueryUnspecified || !isVLLMThinkingModel(modelName) {
+		return false
+	}
+	if supportsVLLMThinkingOverride(meta, modelName) {
+		return true
+	}
+	if lg := gmw.GetLogger(c); lg != nil {
+		channelType := 0
+		if meta != nil {
+			channelType = meta.ChannelType
+		}
+		lg.Debug("skipped vllm thinking override",
+			zap.String("model", modelName),
+			zap.Int("channel_type", channelType),
+			zap.Bool("base_url_matches_vllm", isLikelyVLLMBaseURL(meta)),
+		)
+	}
+	return false
+}
+
+// supportsVLLMThinkingOverride reports whether a model/provider pair follows the
+// vLLM/Qwen chat_template_kwargs toggle.
+func supportsVLLMThinkingOverride(meta *metalib.Meta, modelName string) bool {
+	if !isVLLMThinkingModel(modelName) {
+		return false
+	}
+	if meta == nil {
+		return false
+	}
+
+	return meta.ChannelType == channeltype.OpenAICompatible || isLikelyVLLMBaseURL(meta)
+}
+
+// isVLLMThinkingModel reports whether a model name matches the known Qwen/vLLM
+// thinking toggle convention.
+func isVLLMThinkingModel(modelName string) bool {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	if name == "" {
+		return false
+	}
+
+	return strings.Contains(name, "qwen3")
+}
+
+// isLikelyVLLMBaseURL reports whether the configured upstream base URL clearly
+// identifies a vLLM deployment.
+func isLikelyVLLMBaseURL(meta *metalib.Meta) bool {
+	if meta == nil {
+		return false
+	}
+	baseURL := strings.ToLower(strings.TrimSpace(meta.BaseURL))
+	if baseURL == "" {
+		return false
+	}
+
+	return strings.Contains(baseURL, "vllm")
+}
+
+// ensureExtraBodyChatTemplateThinking reports whether extra_body may receive a default enable_thinking value.
+func ensureExtraBodyChatTemplateThinking(extraBody map[string]any) bool {
+	if extraBody == nil {
+		return true
+	}
+	chatTemplateKwargs, ok := extraBody["chat_template_kwargs"].(map[string]any)
+	if !ok || chatTemplateKwargs == nil {
+		return true
+	}
+	_, exists := chatTemplateKwargs["enable_thinking"]
+	return !exists
+}
+
+// applyEnableThinking writes enable_thinking into extra_body.chat_template_kwargs.
+func applyEnableThinking(extraBody map[string]any, enabled bool) {
+	chatTemplateKwargs, _ := extraBody["chat_template_kwargs"].(map[string]any)
+	if chatTemplateKwargs == nil {
+		chatTemplateKwargs = map[string]any{}
+	}
+	chatTemplateKwargs["enable_thinking"] = enabled
+	extraBody["chat_template_kwargs"] = chatTemplateKwargs
 }
 
 // resolveModelName determines the effective model name, preferring the mapped
@@ -89,21 +243,22 @@ func supportsThinkingInjection(meta *metalib.Meta, modelName string) bool {
 		}
 	}
 
+	if cfg, known := reasoningModelConfig(meta, modelName); known {
+		return len(cfg.SupportedReasoningEfforts) > 0
+	}
 	return isReasoningCapableModel(modelName)
 }
 
 // ensureReasoningEffort populates reasoning_effort on the chat request when it
-// has not been provided by the caller.
-func ensureReasoningEffort(c *gin.Context, request *relaymodel.GeneralOpenAIRequest, modelName string) {
+// has not been provided by the caller. Parameters: c supplies query values,
+// request is mutated, and modelName/meta select the upstream catalog. Returns: none.
+func ensureReasoningEffort(c *gin.Context, request *relaymodel.GeneralOpenAIRequest, modelName string, meta *metalib.Meta) {
 	if request.ReasoningEffort != nil && strings.TrimSpace(*request.ReasoningEffort) != "" {
 		return
 	}
 
 	requested := strings.TrimSpace(c.Query("reasoning_effort"))
-	desired := normalizeReasoningEffort(modelName, requested)
-	if desired == "" {
-		desired = defaultReasoningEffort(modelName)
-	}
+	desired := queryReasoningEffort(meta, modelName, requested)
 	if desired == "" {
 		return
 	}
@@ -131,8 +286,10 @@ func ensureIncludeReasoning(meta *metalib.Meta, request *relaymodel.GeneralOpenA
 	request.IncludeReasoning = &include
 }
 
-// ensureResponseReasoning ensures Response API requests include a reasoning effort configuration.
-func ensureResponseReasoning(c *gin.Context, request *openaipayload.ResponseAPIRequest, modelName string) {
+// ensureResponseReasoning adds a query-selected effort without replacing body values.
+// Parameters: c supplies query values, request is mutated, and modelName/meta
+// select the upstream catalog. Returns: none.
+func ensureResponseReasoning(c *gin.Context, request *openaipayload.ResponseAPIRequest, modelName string, meta *metalib.Meta) {
 	var existing string
 	if request.Reasoning != nil && request.Reasoning.Effort != nil {
 		existing = strings.TrimSpace(*request.Reasoning.Effort)
@@ -142,10 +299,7 @@ func ensureResponseReasoning(c *gin.Context, request *openaipayload.ResponseAPIR
 	}
 
 	requested := strings.TrimSpace(c.Query("reasoning_effort"))
-	desired := normalizeReasoningEffort(modelName, requested)
-	if desired == "" {
-		desired = defaultReasoningEffort(modelName)
-	}
+	desired := queryReasoningEffort(meta, modelName, requested)
 	if desired == "" {
 		return
 	}
@@ -206,6 +360,8 @@ func isReasoningCapableModel(modelName string) bool {
 		return true
 	case strings.Contains(name, "deepseek-r1"):
 		return true
+	case strings.HasPrefix(name, "deepseek-v4-"):
+		return true
 	case strings.Contains(name, "reasoner"):
 		return true
 	default:
@@ -225,12 +381,27 @@ func defaultReasoningEffort(modelName string) string {
 	return "high"
 }
 
-// normalizeReasoningEffort sanitizes a requested reasoning effort value for a model.
+// normalizeReasoningEffort sanitizes a requested reasoning effort for a model.
+// Parameters: modelName selects provider-specific rules and effort is the requested value.
+// Returns: a normalized provider-compatible value, or an empty string when unsupported.
 func normalizeReasoningEffort(modelName, effort string) string {
 	normalized := strings.ToLower(strings.TrimSpace(effort))
 	if normalized == "" {
 		return ""
 	}
+
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	if strings.HasPrefix(name, "deepseek-v4-") {
+		switch normalized {
+		case "medium", "xhigh":
+			return "high"
+		case "low", "high", "max":
+			return normalized
+		default:
+			return ""
+		}
+	}
+
 	if !isReasoningEffortAllowed(modelName, normalized) {
 		return ""
 	}
@@ -242,17 +413,25 @@ func isReasoningEffortAllowed(modelName, effort string) bool {
 	if effort == "" {
 		return false
 	}
-	switch effort {
-	case "low", "medium", "high":
-	default:
-		return false
-	}
 
 	name := strings.ToLower(strings.TrimSpace(modelName))
 	if strings.Contains(name, "deep-research") || isMediumOnlyOpenAIReasoningModel(name) {
 		return effort == "medium"
 	}
-	return true
+
+	switch effort {
+	case "low", "medium", "high":
+		return true
+	case "none", "minimal", "xhigh", "max":
+		// Extended GPT-5 effort ladder: xhigh (since GPT-5.4), max (since GPT-5.6),
+		// and the legacy none/minimal aliases. Gate to the GPT-5 (non-chat) family;
+		// the openai adaptor re-normalizes per model and coerces any value the
+		// specific model does not support to its default, so other providers keep
+		// their previous {low,medium,high} behaviour on the query-parameter path.
+		return strings.HasPrefix(name, "gpt-5") && !strings.HasPrefix(name, "gpt-5-chat")
+	default:
+		return false
+	}
 }
 
 // stringPtr returns a pointer to a copy of the provided string value.

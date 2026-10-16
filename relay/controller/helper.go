@@ -10,22 +10,25 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing"
-	"github.com/songquanpeng/one-api/relay/billing/ratio"
-	"github.com/songquanpeng/one-api/relay/channeltype"
-	"github.com/songquanpeng/one-api/relay/constant/role"
-	"github.com/songquanpeng/one-api/relay/controller/validator"
-	"github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
-	quotautil "github.com/songquanpeng/one-api/relay/quota"
-	"github.com/songquanpeng/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/model"
+	relayadaptor "github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/adaptor/gemini"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	vertexaiadaptor "github.com/Laisky/one-api/relay/adaptor/vertexai"
+	"github.com/Laisky/one-api/relay/apitype"
+	"github.com/Laisky/one-api/relay/billing"
+	"github.com/Laisky/one-api/relay/billing/ratio"
+	"github.com/Laisky/one-api/relay/channeltype"
+	"github.com/Laisky/one-api/relay/constant/role"
+	"github.com/Laisky/one-api/relay/controller/validator"
+	"github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/pricing"
+	quotautil "github.com/Laisky/one-api/relay/quota"
+	"github.com/Laisky/one-api/relay/relaymode"
 )
 
 func getAndValidateTextRequest(c *gin.Context, relayMode int) (*relaymodel.GeneralOpenAIRequest, error) {
@@ -36,7 +39,7 @@ func getAndValidateTextRequest(c *gin.Context, relayMode int) (*relaymodel.Gener
 	}
 
 	// Validate for unknown parameters requests
-	if err = validator.ValidateUnknownParameters(requestBody); err != nil {
+	if err = validator.ValidateUnknownParametersWithContext(c, requestBody); err != nil {
 		return nil, errors.Wrap(err, "unknown parameter validation failed")
 	}
 
@@ -99,60 +102,184 @@ func getPromptTokens(ctx context.Context, textRequest *relaymodel.GeneralOpenAIR
 	default:
 		// Log error for unhandled relay modes that should have billing
 		gmw.GetLogger(ctx).Error("getPromptTokens: unhandled relay mode without billing logic",
-			zap.Int("relayMode", relayMode),
+			zap.Int("relay_mode", relayMode),
 			zap.String("model", textRequest.Model))
 	}
 
 	return 0
 }
 
-func getPreConsumedQuota(textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64) int64 {
-	preConsumedTokens := config.PreConsumedQuota + int64(promptTokens)
+func getPreConsumedQuota(textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64, completionRatio float64) int64 {
+	promptQuota := float64(config.PreConsumedQuota+int64(promptTokens)) * ratio
+	completionQuota := 0.0
 	// Prefer max_completion_tokens; fall back to deprecated max_tokens
 	if textRequest.MaxCompletionTokens != nil && *textRequest.MaxCompletionTokens > 0 {
-		preConsumedTokens += int64(*textRequest.MaxCompletionTokens)
+		completionQuota = float64(*textRequest.MaxCompletionTokens) * ratio * completionRatio
 	} else if textRequest.MaxTokens != 0 {
-		preConsumedTokens += int64(textRequest.MaxTokens)
+		completionQuota = float64(textRequest.MaxTokens) * ratio * completionRatio
 	}
 
-	baseQuota := int64(float64(preConsumedTokens) * ratio)
-	return baseQuota
+	return int64(promptQuota + completionQuota)
 }
 
-func preConsumeQuota(c *gin.Context, textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64, meta *meta.Meta) (int64, *relaymodel.ErrorWithStatusCode) {
-	ctx := gmw.Ctx(c)
-	lg := gmw.GetLogger(c)
-	preConsumedQuota := getPreConsumedQuota(textRequest, promptTokens, ratio)
+// estimatePromptUsage computes the prompt-side usage used for quota reservation.
+// For Jina, it also validates and stores the request's conservative billing
+// budget. It returns an API error when a safe estimate cannot be produced.
+func estimatePromptUsage(c *gin.Context, meta *meta.Meta, textRequest *relaymodel.GeneralOpenAIRequest) (*relaymodel.Usage, *relaymodel.ErrorWithStatusCode) {
+	if meta.ChannelType == channeltype.Jina {
+		return prepareJinaBudget(c, meta, textRequest)
+	}
+	if meta.Mode == relaymode.Embeddings {
+		return estimateEmbeddingPromptUsage(c, meta, textRequest)
+	}
 
-	tokenQuota := c.GetInt64(ctxkey.TokenQuota)
-	tokenQuotaUnlimited := c.GetBool(ctxkey.TokenQuotaUnlimited)
-	userQuota, err := model.CacheGetUserQuota(ctx, meta.UserId)
-	if err != nil {
-		return preConsumedQuota, openai.ErrorWrapper(err, "get_user_quota_failed", http.StatusInternalServerError)
-	}
-	if userQuota-preConsumedQuota < 0 {
-		return preConsumedQuota, openai.ErrorWrapper(errors.New("user quota is not enough"), "insufficient_user_quota", http.StatusForbidden)
-	}
-	err = model.CacheDecreaseUserQuota(ctx, meta.UserId, preConsumedQuota)
-	if err != nil {
-		return preConsumedQuota, openai.ErrorWrapper(err, "decrease_user_quota_failed", http.StatusInternalServerError)
-	}
-	if userQuota > 100*preConsumedQuota &&
-		(tokenQuotaUnlimited || tokenQuota > 100*preConsumedQuota) {
-		// in this case, we do not pre-consume quota
-		// because the user and token have enough quota
-		preConsumedQuota = 0
-		lg.Info("user has enough quota, trusted and no need to pre-consume", zap.Int("user_id", meta.UserId), zap.Int64("user_quota", userQuota))
-	}
-	if preConsumedQuota > 0 {
-		err := model.PreConsumeTokenQuota(ctx, meta.TokenId, preConsumedQuota)
-		if err != nil {
-			return preConsumedQuota, openai.ErrorWrapper(err, "pre_consume_token_quota_failed", http.StatusForbidden)
+	promptTokens := getPromptTokens(gmw.Ctx(c), textRequest, meta.Mode)
+	return &relaymodel.Usage{
+		PromptTokens: promptTokens,
+		TotalTokens:  promptTokens,
+	}, nil
+}
+
+// estimateEmbeddingPromptUsage computes preflight embedding usage, preferring Google countTokens for Gemini-backed channels.
+// Parameters: c is the current request context, meta contains routing information, and textRequest is the validated embeddings payload.
+// Returns: the prompt usage snapshot or an API error when a safe estimate cannot be produced.
+func estimateEmbeddingPromptUsage(c *gin.Context, meta *meta.Meta, textRequest *relaymodel.GeneralOpenAIRequest) (*relaymodel.Usage, *relaymodel.ErrorWithStatusCode) {
+	var (
+		usage  *relaymodel.Usage
+		bizErr *relaymodel.ErrorWithStatusCode
+	)
+
+	switch meta.APIType {
+	case apitype.Gemini:
+		usage, _, bizErr = gemini.EstimateEmbeddingPromptUsage(c, meta, textRequest)
+	case apitype.VertexAI:
+		usage, _, bizErr = vertexaiadaptor.EstimateGeminiEmbeddingPromptUsage(c, meta, textRequest)
+	default:
+		promptTokens := getPromptTokens(gmw.Ctx(c), textRequest, meta.Mode)
+		usage = &relaymodel.Usage{
+			PromptTokens: promptTokens,
+			TotalTokens:  promptTokens,
 		}
 	}
-	return preConsumedQuota, nil
+	if bizErr != nil {
+		return nil, bizErr
+	}
+	if usage != nil && usage.PromptTokensDetails != nil {
+		c.Set(ctxkey.EmbeddingPromptTokensDetails, usage.PromptTokensDetails)
+	}
+	return usage, nil
 }
 
+// estimatePreConsumedQuota derives the quota reservation amount before dispatching the upstream request.
+// Parameters: textRequest is the validated payload, promptUsage is the preflight prompt usage, pricing arguments resolve effective rates, and meta identifies the request mode.
+// Returns: the quota amount to reserve before forwarding the request.
+func estimatePreConsumedQuota(
+	textRequest *relaymodel.GeneralOpenAIRequest,
+	promptUsage *relaymodel.Usage,
+	modelRatio float64,
+	completionRatio float64,
+	channelModelRatio map[string]float64,
+	groupRatio float64,
+	channelModelConfigs map[string]model.ModelConfigLocal,
+	channelCompletionRatio map[string]float64,
+	meta *meta.Meta,
+	providerPayload ...any,
+) int64 {
+	// A generation is priced once regardless of token estimates or receipts.
+	// Admission rejects unresolved contracts before this estimate can authorize work.
+	if meta != nil {
+		provider := resolvePricingAdaptor(meta)
+		base, known := pricing.ResolveModelConfig(textRequest.Model, nil, provider, meta.StartTime)
+		if known && base.PricingProvenance != nil && base.PricingProvenance.Unit == relayadaptor.TariffUnitGeneration {
+			result := quotautil.Compute(quotautil.ComputeInput{Usage: &relaymodel.Usage{},
+				ModelName: textRequest.Model, GroupRatio: groupRatio, ChannelModelConfigs: channelModelConfigs,
+				PricingAdaptor: provider, RequestTime: meta.StartTime})
+			return result.TotalQuota
+		}
+	}
+	promptTokens := 0
+	if promptUsage != nil {
+		promptTokens = promptUsage.PromptTokens
+	}
+
+	if meta != nil && meta.Mode == relaymode.Embeddings && promptUsage != nil {
+		computeResult := quotautil.Compute(quotautil.ComputeInput{
+			Usage:                  promptUsage,
+			ModelName:              textRequest.Model,
+			ModelRatio:             modelRatio,
+			ChannelModelRatio:      channelModelRatio,
+			GroupRatio:             groupRatio,
+			ChannelModelConfigs:    channelModelConfigs,
+			ChannelCompletionRatio: channelCompletionRatio,
+			PricingAdaptor:         resolvePricingAdaptor(meta),
+			RequestTime:            meta.StartTime,
+		})
+		bufferQuota := int64(float64(config.PreConsumedQuota) * modelRatio * groupRatio)
+		return computeResult.TotalQuota + bufferQuota
+	}
+
+	if meta != nil {
+		cfg, _ := pricing.ResolveModelConfigRatioOnly(textRequest.Model, channelModelConfigs, resolvePricingAdaptor(meta), meta.StartTime)
+		if len(cfg.Tiers) > 0 {
+			maxOutput := textRequest.MaxTokens
+			if textRequest.MaxCompletionTokens != nil && *textRequest.MaxCompletionTokens > 0 {
+				maxOutput = *textRequest.MaxCompletionTokens
+			}
+			count := 1
+			if textRequest.N != nil {
+				count = *textRequest.N
+			}
+			payload := any(textRequest)
+			if len(providerPayload) > 0 {
+				payload = providerPayload[0]
+			}
+			write5m, write1h, cacheErr := tierAdmissionCacheWrites(payload)
+			if cacheErr != nil {
+				return -1
+			}
+			quote, applies, err := quotautil.EstimateTierAdmission(quotautil.ComputeInput{
+				Usage: promptUsage, ModelName: textRequest.Model, ModelRatio: modelRatio,
+				ChannelModelRatio: channelModelRatio, GroupRatio: groupRatio,
+				ChannelModelConfigs: channelModelConfigs, ChannelCompletionRatio: channelCompletionRatio,
+				PricingAdaptor: resolvePricingAdaptor(meta), RequestTime: meta.StartTime,
+			}, maxOutput, config.PreConsumedQuota, quotautil.AdmissionOptions{CacheWrite5m: write5m, CacheWrite1h: write1h, OutputCount: count})
+			if applies {
+				if err != nil {
+					return -1
+				}
+				return quote
+			}
+		}
+	}
+	return getPreConsumedQuota(textRequest, promptTokens, modelRatio*groupRatio, completionRatio)
+}
+
+// preConsumeQuota reserves quota before the upstream request is sent. It returns
+// the amount reserved or an API error for insufficient balance or an invalid Jina
+// budget or pricing contract.
+func preConsumeQuota(
+	c *gin.Context,
+	textRequest *relaymodel.GeneralOpenAIRequest,
+	promptUsage *relaymodel.Usage,
+	modelRatio float64,
+	completionRatio float64,
+	channelModelRatio map[string]float64,
+	groupRatio float64,
+	channelModelConfigs map[string]model.ModelConfigLocal,
+	channelCompletionRatio map[string]float64,
+	meta *meta.Meta,
+) (int64, *relaymodel.ErrorWithStatusCode) {
+	if meta.ChannelType == channeltype.Jina {
+		return preConsumeJinaQuota(c, meta)
+	}
+	quote := estimatePreConsumedQuota(textRequest, promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta, tierAdmissionPreparedPayload(c, textRequest))
+	return reservePaidRequestQuota(c, meta, quote, "chat_preconsume")
+}
+
+// postConsumeQuota computes and records the final chat-style request charge. It
+// retains prior reservations for missing, zero, or explicitly estimated usage,
+// accounts for incremental charges, and returns the total quota submitted for
+// settlement.
 func postConsumeQuota(ctx context.Context,
 	usage *relaymodel.Usage,
 	meta *meta.Meta,
@@ -161,86 +288,132 @@ func postConsumeQuota(ctx context.Context,
 	preConsumedQuota int64,
 	incrementallyCharged int64,
 	modelRatio float64,
+	channelModelRatio map[string]float64,
 	groupRatio float64,
 	systemPromptReset bool,
+	channelModelConfigs map[string]model.ModelConfigLocal,
 	channelCompletionRatio map[string]float64) (quota int64) {
+	// !! NO-USAGE / ZERO-USAGE GUARD !!
+	//
+	// An upstream that reports no usage must not make the request free, and must
+	// not make it invisible either. Reconciling with zero usage yields
+	// quotaDelta = 0 - preConsumedQuota, which refunds the estimate; returning
+	// early skips settlement altogether and strands the provisional log row at
+	// LogTypeProvisional, which every Logs-page query filters out — leaving a real
+	// charge nobody can see. So settle at the pre-consumed estimate (a zero delta)
+	// and fall through to the single settlement call below.
+	settledAtEstimate := false
 	if usage == nil {
-		gmw.GetLogger(ctx).Error("usage is nil, which is unexpected")
-		return
+		gmw.GetLogger(ctx).Error("post-billing received no usage; settling at the pre-consumed estimate",
+			zap.Int64("pre_consumed_quota", preConsumedQuota),
+			zap.String("model", textRequest.Model),
+		)
+		usage = &relaymodel.Usage{}
+		settledAtEstimate = true
+	} else if !hasBillableUsage(usage) && preConsumedQuota > 0 {
+		gmw.GetLogger(ctx).Warn("post-billing received zero usage; settling at the pre-consumed estimate",
+			zap.Int64("pre_consumed_quota", preConsumedQuota),
+			zap.String("model", textRequest.Model),
+		)
+		settledAtEstimate = true
 	}
 
-	pricingAdaptor := relay.GetAdaptor(meta.ChannelType)
+	pricingAdaptor := resolvePricingAdaptor(meta)
 	computeResult := quotautil.Compute(quotautil.ComputeInput{
 		Usage:                  usage,
 		ModelName:              textRequest.Model,
 		ModelRatio:             modelRatio,
+		ChannelModelRatio:      channelModelRatio,
 		GroupRatio:             groupRatio,
+		ChannelModelConfigs:    channelModelConfigs,
 		ChannelCompletionRatio: channelCompletionRatio,
 		PricingAdaptor:         pricingAdaptor,
+		RequestTime:            meta.StartTime,
 	})
+	retainUnpricedUsage(ctx, usage, computeResult)
 
-	quota = computeResult.TotalQuota
-	totalTokens := computeResult.PromptTokens + computeResult.CompletionTokens
-	if totalTokens == 0 {
+	quota = exactJinaUsageQuota(ctx, meta, usage, computeResult.TotalQuota, preConsumedQuota+incrementallyCharged,
+		computeResult.UsedModelRatio, computeResult.UsedCompletionRatio, groupRatio)
+	if !hasBillableUsage(usage) {
 		quota = 0
+	}
+	if usage.BillingEstimateReason != "" {
+		quota = max(quota, preConsumedQuota+incrementallyCharged, usage.BillingEstimateQuotaFloor)
+	}
+	if settledAtEstimate {
+		// Keep exactly what was already debited: a zero delta charges nothing
+		// extra and, crucially, refunds nothing.
+		quota = max(preConsumedQuota+incrementallyCharged, usage.BillingEstimateQuotaFloor)
+		usage.BillingEstimateReason = "missing_or_zero_usage_retained_reservation"
 	}
 
 	quotaDelta := quota - preConsumedQuota - incrementallyCharged
-	// Derive RequestId/TraceId from std context if possible (gin ctx embedded by gmw.BackgroundCtx)
-	var requestId string
-	if ginCtx, ok := gmw.GetGinCtxFromStdCtx(ctx); ok {
-		requestId = ginCtx.GetString(ctxkey.RequestId)
-	}
-	traceId := tracing.GetTraceIDFromContext(ctx)
+	// Resolve request-scoped identifiers from the detached billing snapshot (or, for a
+	// synchronous caller, from the embedded gin context). NEVER read them off a live
+	// *gin.Context here: this runs inside a post-billing goroutine and gin recycles c
+	// via sync.Pool once the handler returns.
+	billingID := billingIdentityFromContext(ctx)
+	requestId := billingID.requestID
+	provisionalLogId := billingID.provisionalLogID
+	traceId := billingID.traceID
 	if meta.TokenId > 0 && meta.UserId > 0 && meta.ChannelId > 0 {
-		var toolSummary *model.ToolUsageSummary
-		if ginCtx, ok := gmw.GetGinCtxFromStdCtx(ctx); ok {
-			if raw, exists := ginCtx.Get(ctxkey.ToolInvocationSummary); exists {
-				if summary, ok := raw.(*model.ToolUsageSummary); ok {
-					toolSummary = summary
-				}
-			}
-		}
-		metadata := model.AppendToolUsageMetadata(nil, toolSummary)
-		metadata = model.AppendCacheWriteTokensMetadata(metadata, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens)
+		toolSummary := billingID.toolSummary
+		metadata := billingEstimateMetadata(model.AppendCacheWriteTokensMetadata(nil, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens), usage.BillingEstimateReason)
 
 		billing.PostConsumeQuotaDetailed(billing.QuotaConsumeDetail{
-			Ctx:                    ctx,
-			TokenId:                meta.TokenId,
-			QuotaDelta:             quotaDelta,
-			TotalQuota:             quota,
-			UserId:                 meta.UserId,
-			ChannelId:              meta.ChannelId,
-			PromptTokens:           computeResult.PromptTokens,
-			CompletionTokens:       computeResult.CompletionTokens,
-			ModelRatio:             computeResult.UsedModelRatio,
-			GroupRatio:             groupRatio,
-			ModelName:              textRequest.Model,
-			TokenName:              meta.TokenName,
-			IsStream:               meta.IsStream,
-			StartTime:              meta.StartTime,
-			SystemPromptReset:      systemPromptReset,
-			CompletionRatio:        computeResult.UsedCompletionRatio,
-			ToolsCost:              usage.ToolsCost,
-			CachedPromptTokens:     computeResult.CachedPromptTokens,
-			CachedCompletionTokens: 0,
-			CacheWrite5mTokens:     usage.CacheWrite5mTokens,
-			CacheWrite1hTokens:     usage.CacheWrite1hTokens,
-			Metadata:               metadata,
-			RequestId:              requestId,
-			TraceId:                traceId,
+			Ctx:                ctx,
+			TokenId:            meta.TokenId,
+			QuotaDelta:         quotaDelta,
+			TotalQuota:         quota,
+			UserId:             meta.UserId,
+			UserUUID:           meta.UserUUID,
+			ChannelId:          meta.ChannelId,
+			ChannelUUID:        meta.ChannelUUID,
+			PromptTokens:       computeResult.PromptTokens,
+			CompletionTokens:   computeResult.CompletionTokens,
+			ModelRatio:         computeResult.UsedModelRatio,
+			GroupRatio:         groupRatio,
+			OriginModelName:    meta.OriginModelName,
+			ModelName:          textRequest.Model,
+			TokenUUID:          meta.TokenUUID,
+			TokenName:          meta.TokenName,
+			IsStream:           meta.IsStream,
+			StartTime:          meta.StartTime,
+			SystemPromptReset:  systemPromptReset,
+			CompletionRatio:    computeResult.UsedCompletionRatio,
+			ToolsCost:          usage.ToolsCost,
+			CachedPromptTokens: computeResult.CachedPromptTokens,
+			CacheWrite5mTokens: usage.CacheWrite5mTokens,
+			CacheWrite1hTokens: usage.CacheWrite1hTokens,
+			Metadata:           metadata,
+			RequestId:          requestId,
+			TraceId:            traceId,
+			ProvisionalLogId:   provisionalLogId,
+			UserAPIFormat:      resolveUserAPIFormat(meta.Mode),
+			UpstreamAPIFormat:  apitype.String(meta.APIType),
+			UpstreamEndpoint:   meta.UpstreamRequestURL,
+			ToolUsageSummary:   toolSummary,
 		})
 	} else {
 		gmw.GetLogger(ctx).Error("meta information incomplete, cannot post consume quota",
-			zap.Int("token_id", meta.TokenId),
-			zap.Int("user_id", meta.UserId),
-			zap.Int("channel_id", meta.ChannelId),
+			zap.Int("meta_token_id", meta.TokenId),
+			zap.Int("meta_user_id", meta.UserId),
+			zap.Int("meta_channel_id", meta.ChannelId),
 			zap.String("request_id", requestId),
 			zap.String("trace_id", traceId),
 		)
 	}
 
 	return quota
+}
+
+// resolveUserAPIFormat returns the snake_case user-facing API format name for the given relay mode.
+// Returns an empty string when the mode is Unknown so callers can omit the metadata key.
+func resolveUserAPIFormat(mode int) string {
+	if mode == relaymode.Unknown {
+		return ""
+	}
+	return relaymode.String(mode)
 }
 
 // postConsumeQuotaWithTraceID is deprecated; callers should pass IDs via QuotaConsumeDetail
@@ -251,84 +424,19 @@ func postConsumeQuotaWithTraceID(ctx context.Context, traceId string,
 	ratio float64,
 	preConsumedQuota int64,
 	modelRatio float64,
+	channelModelRatio map[string]float64,
 	groupRatio float64,
 	systemPromptReset bool,
+	channelModelConfigs map[string]model.ModelConfigLocal,
 	channelCompletionRatio map[string]float64) (quota int64) {
-	if usage == nil {
-		gmw.GetLogger(ctx).Error("usage is nil, which is unexpected")
-		return
+	if ctx == nil {
+		ctx = context.Background()
 	}
-
-	pricingAdaptor := relay.GetAdaptor(meta.ChannelType)
-	computeResult := quotautil.Compute(quotautil.ComputeInput{
-		Usage:                  usage,
-		ModelName:              textRequest.Model,
-		ModelRatio:             modelRatio,
-		GroupRatio:             groupRatio,
-		ChannelCompletionRatio: channelCompletionRatio,
-		PricingAdaptor:         pricingAdaptor,
-	})
-
-	quota = computeResult.TotalQuota
-	totalTokens := computeResult.PromptTokens + computeResult.CompletionTokens
-	if totalTokens == 0 {
-		quota = 0
-	}
-
-	quotaDelta := quota - preConsumedQuota
-	var requestId string
-	if ginCtx, ok := gmw.GetGinCtxFromStdCtx(ctx); ok {
-		requestId = ginCtx.GetString(ctxkey.RequestId)
-	}
-	if meta.TokenId > 0 && meta.UserId > 0 && meta.ChannelId > 0 {
-		var toolSummary *model.ToolUsageSummary
-		if ginCtx, ok := gmw.GetGinCtxFromStdCtx(ctx); ok {
-			if raw, exists := ginCtx.Get(ctxkey.ToolInvocationSummary); exists {
-				if summary, ok := raw.(*model.ToolUsageSummary); ok {
-					toolSummary = summary
-				}
-			}
-		}
-		metadata := model.AppendToolUsageMetadata(nil, toolSummary)
-		metadata = model.AppendCacheWriteTokensMetadata(metadata, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens)
-
-		billing.PostConsumeQuotaDetailed(billing.QuotaConsumeDetail{
-			Ctx:                    ctx,
-			TokenId:                meta.TokenId,
-			QuotaDelta:             quotaDelta,
-			TotalQuota:             quota,
-			UserId:                 meta.UserId,
-			ChannelId:              meta.ChannelId,
-			PromptTokens:           computeResult.PromptTokens,
-			CompletionTokens:       computeResult.CompletionTokens,
-			ModelRatio:             computeResult.UsedModelRatio,
-			GroupRatio:             groupRatio,
-			ModelName:              textRequest.Model,
-			TokenName:              meta.TokenName,
-			IsStream:               meta.IsStream,
-			StartTime:              meta.StartTime,
-			SystemPromptReset:      systemPromptReset,
-			CompletionRatio:        computeResult.UsedCompletionRatio,
-			ToolsCost:              usage.ToolsCost,
-			CachedPromptTokens:     computeResult.CachedPromptTokens,
-			CachedCompletionTokens: 0,
-			CacheWrite5mTokens:     usage.CacheWrite5mTokens,
-			CacheWrite1hTokens:     usage.CacheWrite1hTokens,
-			Metadata:               metadata,
-			RequestId:              requestId,
-			TraceId:                traceId,
-		})
-	} else {
-		gmw.GetLogger(ctx).Error("meta information incomplete, cannot post consume quota",
-			zap.Int("token_id", meta.TokenId),
-			zap.Int("user_id", meta.UserId),
-			zap.Int("channel_id", meta.ChannelId),
-			zap.String("request_id", requestId),
-			zap.String("trace_id", traceId),
-		)
-	}
-
-	return quota
+	identity := billingIdentityFromContext(ctx)
+	identity.traceID = traceId
+	ctx = context.WithValue(ctx, billingIdentityKey{}, identity)
+	return postConsumeQuota(ctx, usage, meta, textRequest, ratio, preConsumedQuota, 0, modelRatio,
+		channelModelRatio, groupRatio, systemPromptReset, channelModelConfigs, channelCompletionRatio)
 }
 
 func isErrorHappened(meta *meta.Meta, resp *http.Response) bool {
@@ -357,6 +465,7 @@ func isErrorHappened(meta *meta.Meta, resp *http.Response) bool {
 	return false
 }
 
+// setSystemPrompt applies the channel system prompt and logs only its byte count.
 func setSystemPrompt(ctx context.Context, request *relaymodel.GeneralOpenAIRequest, prompt string) (reset bool) {
 	if prompt == "" {
 		return false
@@ -367,13 +476,13 @@ func setSystemPrompt(ctx context.Context, request *relaymodel.GeneralOpenAIReque
 	lg := gmw.GetLogger(ctx)
 	if request.Messages[0].Role == role.System {
 		request.Messages[0].Content = prompt
-		lg.Info("rewrite system prompt", zap.String("prompt", prompt))
+		lg.Info("rewrite system prompt", zap.Int("prompt_bytes", len(prompt)))
 		return true
 	}
 	request.Messages = append([]relaymodel.Message{{
 		Role:    role.System,
 		Content: prompt,
 	}}, request.Messages...)
-	lg.Info("add system prompt", zap.String("prompt", prompt))
+	lg.Info("add system prompt", zap.Int("prompt_bytes", len(prompt)))
 	return true
 }

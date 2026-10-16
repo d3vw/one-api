@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,8 +10,8 @@ import (
 	"github.com/Laisky/errors/v2"
 	"github.com/Laisky/zap"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/logger"
 )
 
 // MigrateAbilitySuspendUntilColumn normalizes legacy suspend_until values so the column can be stored
@@ -73,7 +74,7 @@ func migrateAbilitySuspendUntilMySQL() error {
 
 	logger.Logger.Debug("Normalizing legacy MySQL suspend_until values before column alter")
 	if err := normalizeAbilitySuspendUntilValues(); err != nil {
-		return err
+		return errors.Wrap(err, "normalize MySQL ability suspend_until values")
 	}
 
 	if err := DB.Exec("ALTER TABLE abilities MODIFY suspend_until DATETIME NULL").Error; err != nil {
@@ -100,7 +101,7 @@ func migrateAbilitySuspendUntilPostgres() error {
 
 	logger.Logger.Debug("Normalizing legacy PostgreSQL suspend_until values before column alter")
 	if err := normalizeAbilitySuspendUntilValues(); err != nil {
-		return err
+		return errors.Wrap(err, "normalize Postgres ability suspend_until values")
 	}
 
 	alter := "ALTER TABLE abilities ALTER COLUMN suspend_until TYPE TIMESTAMP USING NULLIF(suspend_until, '')::timestamp"
@@ -162,11 +163,13 @@ func normalizeAbilitySuspendUntilValues() error {
 	for _, row := range rows {
 		parsed, ok := parseLegacySuspendUntil(row.Raw)
 		if !ok {
+			// Startup migration: only the ability row is in scope, so the channel
+			// reference is resolved explicitly (snapshot first, then one narrow SELECT).
 			logger.Logger.Warn("unable to parse legacy suspend_until value, resetting to NULL",
-				zap.String("group", row.Group),
-				zap.String("model", row.Model),
-				zap.Int("channel_id", row.ChannelID),
-				zap.ByteString("raw", row.Raw))
+				append(LookupChannelRef(context.Background(), row.ChannelID).Zap(),
+					zap.String("group", row.Group),
+					zap.String("model", row.Model),
+					zap.ByteString("raw", row.Raw))...)
 			if err := DB.Exec(fmt.Sprintf("UPDATE abilities SET suspend_until = NULL WHERE %s = ? AND model = ? AND channel_id = ?", groupCol), row.Group, row.Model, row.ChannelID).Error; err != nil {
 				return errors.Wrap(err, "clear invalid suspend_until value")
 			}
@@ -309,7 +312,7 @@ func mysqlColumnDataType(table, column string) (string, error) {
 	var dataType string
 	query := "SELECT DATA_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
 	if err := DB.Raw(query, table, column).Scan(&dataType).Error; err != nil {
-		return "", err
+		return "", errors.Wrapf(err, "query MySQL column data type for %s.%s", table, column)
 	}
 	return strings.ToLower(dataType), nil
 }
@@ -320,7 +323,7 @@ func postgresColumnDataType(table, column string) (string, error) {
 	var dataType string
 	query := "SELECT data_type FROM information_schema.columns WHERE table_name = ? AND column_name = ?"
 	if err := DB.Raw(query, table, column).Scan(&dataType).Error; err != nil {
-		return "", err
+		return "", errors.Wrapf(err, "query Postgres column data type for %s.%s", table, column)
 	}
 	return strings.ToLower(dataType), nil
 }

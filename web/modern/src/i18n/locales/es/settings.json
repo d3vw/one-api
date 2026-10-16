@@ -21,10 +21,31 @@
       "top_up_link": "Enlace de recarga",
       "top_up_link_desc": "Enlace externo para que los usuarios compren o recarguen cuota."
     },
+    "group_ratio": {
+      "description": "Configure los multiplicadores de facturación por grupo de canales. Para añadir un grupo nuevo basta con agregar una entrada aquí.",
+      "fix_errors_first": "Corrija los errores JSON antes de guardar.",
+      "format": "Formatear JSON",
+      "help": "Objeto JSON cuyas claves son nombres de grupos y cuyos valores son multiplicadores aplicados al precio base (p. ej. vip: 0,8 significa 20 % de descuento).",
+      "invalid_entries": "Estas entradas de grupo deben usar un número ≥ 0 y una clave no vacía: {{keys}}",
+      "invalid_json": "Error al analizar JSON: {{message}}",
+      "label": "Ratio de grupos (JSON)",
+      "save": "Guardar ratio de grupos",
+      "save_failed": "No se pudo guardar el ratio de grupos",
+      "saved_message": "Ratio de grupos actualizado.",
+      "saved_success": "Guardado",
+      "saving": "Guardando...",
+      "shape_invalid": "El ratio de grupos debe ser un objeto JSON con la forma { \"nombreGrupo\": ratio }.",
+      "title": "Grupos y ratios",
+      "unsaved": "Cambios sin guardar"
+    },
     "loading": "Cargando ajustes operativos...",
     "logs": {
       "clear_button": "Borrar registros antes de esta fecha",
       "clear_failed": "No se pudieron borrar los registros: {{message}}",
+      "clear_failed_message": "No se pudieron borrar los registros.",
+      "clear_failed_title": "Error al borrar",
+      "clear_success_message": "Se borraron los registros históricos.",
+      "clear_success_title": "Registros borrados",
       "clear_warning": "Esto eliminará permanentemente todos los registros anteriores a la fecha seleccionada.",
       "cleared_success": "¡{{count}} registros borrados!",
       "description": "Elimina registros históricos para liberar espacio",
@@ -32,11 +53,11 @@
     },
     "monitoring": {
       "automatic_disable_channel": "Desactivación automática de canales",
-      "automatic_disable_channel_desc": "Desactiva automáticamente los canales con fallas persistentes.",
+      "automatic_disable_channel_desc": "Desactiva automáticamente un canal cuando su comprobación falla por un error de credenciales, cuota o permisos, cuando no se puede alcanzar el proveedor, o cuando supera el umbral de tiempo de respuesta indicado abajo. Un único 5xx del proveedor no desactiva el canal.\n\nLa comprobación sondea cada canal con su modelo de prueba (o el modelo de chat más barato). Los canales con SKIP, y los que no tienen modelo de formato chat, se omiten y nunca se desactivan.",
       "automatic_enable_channel": "Reactivación automática",
-      "automatic_enable_channel_desc": "Reactiva automáticamente los canales deshabilitados cuando vuelven a estar saludables.",
+      "automatic_enable_channel_desc": "Reactiva automáticamente un canal desactivado cuando su comprobación vuelve a pasar. Los canales omitidos nunca se reactivan automáticamente, porque nunca se sondean.",
       "channel_disable_threshold": "Umbral de desactivación",
-      "channel_disable_threshold_desc": "Porcentaje de fallas a partir del cual se desactiva automáticamente un canal. Predeterminado: 5 %.",
+      "channel_disable_threshold_desc": "Límite de tiempo de respuesta de la comprobación del canal, en SEGUNDOS. Un canal más lento que esto se desactiva aunque el sondeo haya tenido éxito. Predeterminado 5 segundos; 0 desactiva la comprobación de latencia. No es una tasa de fallos.",
       "description": "Configura los umbrales de monitoreo y la gestión de canales",
       "quota_remind_threshold": "Umbral de recordatorio de cuota",
       "quota_remind_threshold_desc": "Cuando la cuota restante baja de este valor, se notifica a los usuarios.",
@@ -55,7 +76,11 @@
       "quota_for_new_user_desc": "Cuota inicial otorgada a cada usuario recién registrado.",
       "save": "Guardar ajustes de cuota",
       "title": "Ajustes de cuota"
-    }
+    },
+    "save_failed_generic": "No se pudo guardar la configuración.",
+    "save_failed_title": "Error al guardar",
+    "save_success_message": "Los cambios se guardaron correctamente.",
+    "save_success_title": "Configuración guardada"
   },
   "other_settings": {
     "branding": {
@@ -66,7 +91,7 @@
       "system_name": "Nombre del sistema",
       "system_name_desc": "Nombre que se muestra en la interfaz y en los correos.",
       "theme": "Tema",
-      "theme_desc": "Nombre del tema de la UI. Soportados: default, berry, air, modern.",
+      "theme_desc": "Nombre del tema de la UI. Soportados: berry, air, modern.",
       "title": "Identidad del sistema"
     },
     "content": {
@@ -90,6 +115,10 @@
       "title": "Gestión de contenido"
     },
     "loading": "Cargando otros ajustes...",
+    "save_failed_message": "No se pudo guardar la configuración.",
+    "save_failed_title": "Error al guardar",
+    "save_success_message": "Configuración guardada correctamente.",
+    "save_success_title": "Guardado",
     "updates": {
       "check_update": "Buscar actualizaciones",
       "description": "Verifica actualizaciones y gestiona la versión del sistema",
@@ -101,24 +130,105 @@
   "personal_settings": {
     "access_token": {
       "description": "Genera tokens de acceso y enlaces de invitación.",
+      "generate_failed": "No se pudo generar el token de acceso.",
       "generate_token": "Generar token de acceso",
       "get_invite_link": "Obtener enlace de invitación",
+      "invite_failed": "No se pudo obtener el enlace de invitación.",
       "title": "Token de acceso e invitación"
     },
+    "oauth_binding": {
+      "bind_failed": "No se pudo iniciar el flujo de vinculación",
+      "bind_lark": "Vincular Lark",
+      "bind_oidc": "Vincular OIDC",
+      "binding": "Vinculando...",
+      "bound_lark": "Cuenta de Lark vinculada",
+      "bound_oidc": "Cuenta OIDC vinculada",
+      "description": "Vincula proveedores de identidad de terceros a tu cuenta para iniciar sesión con un clic.",
+      "lark_label": "Lark",
+      "not_bound": "No vinculada",
+      "oidc_label": "OIDC",
+      "title": "Vinculación de cuentas",
+      "unbind_failed": "No se pudo desvincular la cuenta",
+      "unbind_lark": "Desvincular Lark",
+      "unbind_oidc": "Desvincular OIDC",
+      "unbind_success": "Cuenta desvinculada correctamente"
+    },
+    "passkey": {
+      "delete_button": "Eliminar",
+      "delete_confirm": "¿Estás seguro de que deseas eliminar esta passkey?",
+      "description": "Usa la biometría, llaves de seguridad o tu dispositivo para iniciar sesión sin contraseña.",
+      "errors": {
+        "delete_failed": "Error al eliminar la passkey",
+        "load_failed": "Error al cargar las passkeys",
+        "not_supported": "Las passkeys no son compatibles con este navegador",
+        "register_failed": "Error al registrar la passkey",
+        "rename_failed": "Error al renombrar la passkey",
+        "webauthn_unavailable": "WebAuthn no está disponible"
+      },
+      "list_title": "Tus Passkeys",
+      "name_label": "Nombre de la Passkey",
+      "name_placeholder": "p. ej. MacBook Touch ID",
+      "no_passkeys": "No hay passkeys registradas.",
+      "no_passkeys_desc": "Agrega una passkey para habilitar el inicio de sesión sin contraseña con biometría o una llave de seguridad.",
+      "not_supported_desc": "Tu navegador no es compatible con passkeys. Prueba con un navegador moderno como Chrome, Safari o Edge.",
+      "processing": "Procesando...",
+      "recommended": "Recomendado",
+      "register_button": "Agregar Passkey",
+      "registered": "Registrada",
+      "rename_button": "Renombrar",
+      "rename_placeholder": "Introduce el nuevo nombre",
+      "sign_count": "Número de usos",
+      "title": "Passkeys (WebAuthn)"
+    },
     "profile_info": {
+      "bind_email": "Vincular correo electrónico",
+      "bind_success": "Correo electrónico actualizado correctamente",
+      "binding_email": "Vinculando correo electrónico...",
       "description": "Actualiza tu información personal y ajustes de cuenta.",
       "display_name": "Nombre para mostrar",
       "display_name_placeholder": "Introduce un nombre para mostrar",
       "email": "Correo electrónico",
+      "email_help": "Cambiar el correo electrónico requiere verificación. Envía un código a la nueva dirección y confírmalo abajo.",
       "email_placeholder": "Introduce un correo",
+      "email_required": "Se requiere un correo electrónico válido",
+      "email_verification_code_placeholder": "Introduce el código de verificación por correo",
       "failed": "La actualización falló",
-      "password": "Nueva contraseña (deja vacío para mantener la actual)",
-      "password_placeholder": "Introduce una nueva contraseña",
+      "load_failed": "No se pudo cargar la información del perfil",
+      "send_code": "Enviar código de verificación",
+      "send_code_success": "Código de verificación enviado. Revisa tu bandeja de entrada.",
+      "sending_code": "Enviando código...",
       "success": "Perfil actualizado correctamente",
       "title": "Información del perfil",
       "update_button": "Actualizar perfil",
       "updating": "Actualizando...",
-      "username": "Nombre de usuario"
+      "username": "Nombre de usuario",
+      "username_required": "El nombre de usuario es obligatorio"
+    },
+    "security": {
+      "description": "Gestiona cómo inicias sesión y protege tu cuenta.",
+      "password": {
+        "confirm_password": "Confirmar contraseña",
+        "confirm_password_placeholder": "Vuelve a introducir la nueva contraseña",
+        "description": "Usa una contraseña segura y única como método alternativo de inicio de sesión.",
+        "failed": "Error al actualizar la contraseña",
+        "mismatch": "Las contraseñas no coinciden",
+        "new_password": "Nueva contraseña",
+        "new_password_placeholder": "Introduce la nueva contraseña",
+        "success": "Contraseña actualizada correctamente",
+        "title": "Contraseña",
+        "update_button": "Actualizar contraseña",
+        "updating": "Actualizando..."
+      },
+      "status": {
+        "passkey_off": "Sin passkey",
+        "passkey_on": "Passkey habilitada",
+        "password_off": "Sin contraseña",
+        "password_on": "Contraseña establecida",
+        "title": "Resumen de seguridad",
+        "totp_off": "Sin TOTP",
+        "totp_on": "TOTP habilitado"
+      },
+      "title": "Seguridad de la cuenta"
     },
     "totp": {
       "cancel": "Cancelar",
@@ -140,6 +250,8 @@
         "setup_failed": "Error al configurar TOTP"
       },
       "processing": "Procesando...",
+      "qr_alt": "Código QR de TOTP",
+      "qr_caption": "Autenticación de dos factores",
       "secret_key": "Clave secreta (entrada manual)",
       "setup_desc": "Sigue estos pasos para proteger tu cuenta con TOTP.",
       "setup_instructions_title": "Instrucciones de configuración",
@@ -165,18 +277,21 @@
     "title": "Configuración"
   },
   "system_settings": {
+    "clear": "Borrar",
+    "clear_aria": "Borrar {{key}}",
     "description": "Configura las opciones y ajustes globales del sistema.",
     "descriptions": {
       "About": "Contenido de la página Acerca de (Markdown/HTML compatibles con el frontend).",
       "ApproximateTokenEnabled": "Utiliza un conteo aproximado de tokens más rápido para mejorar el rendimiento (ligeramente menos preciso).",
-      "AutomaticDisableChannelEnabled": "Desactiva automáticamente los canales con fallas persistentes.",
-      "AutomaticEnableChannelEnabled": "Reactiva automáticamente los canales deshabilitados cuando se recuperan.",
-      "ChannelDisableThreshold": "Porcentaje de fallas que dispara la desactivación automática del canal. Predeterminado: 5 %.",
+      "AutomaticDisableChannelEnabled": "Desactiva automáticamente un canal cuando su comprobación falla por un error de credenciales, cuota o permisos, cuando no se puede alcanzar el proveedor, o cuando supera el umbral de tiempo de respuesta indicado abajo. Un único 5xx del proveedor no desactiva el canal.\n\nLa comprobación sondea cada canal con su modelo de prueba (o el modelo de chat más barato). Los canales con SKIP, y los que no tienen modelo de formato chat, se omiten y nunca se desactivan.",
+      "AutomaticEnableChannelEnabled": "Reactiva automáticamente un canal desactivado cuando su comprobación vuelve a pasar. Los canales omitidos nunca se reactivan automáticamente, porque nunca se sondean.",
+      "ChannelDisableThreshold": "Límite de tiempo de respuesta de la comprobación del canal, en SEGUNDOS. Un canal más lento que esto se desactiva aunque el sondeo haya tenido éxito. Predeterminado 5 segundos; 0 desactiva la comprobación de latencia. No es una tasa de fallos.",
       "ChatLink": "Enlace externo de chat/soporte mostrado en la interfaz.",
       "DisplayInCurrencyEnabled": "Muestra el uso y las cuotas como valores monetarios en la UI.",
       "DisplayTokenStatEnabled": "Muestra estadísticas de tokens en registros y paneles cuando existan.",
       "EmailDomainRestrictionEnabled": "Permite registros solo desde los dominios listados.",
       "EmailDomainWhitelist": "Dominios de correo permitidos separados por comas (p. ej. gmail.com, example.com).",
+      "EmailProvider": "Backend que envía el correo saliente. Auto usa Resend cuando hay una clave API configurada; de lo contrario, SMTP. Elige SMTP o Resend para forzar uno. Resend se recomienda en PaaS como Railway que bloquean el SMTP saliente.",
       "EmailVerificationEnabled": "Exige verificación por correo para acciones como registro o restablecimiento de contraseña.",
       "Footer": "Texto o HTML del pie de página mostrado en todo el sitio.",
       "GitHubClientId": "ID de cliente OAuth de GitHub usado para iniciar sesión.",
@@ -198,7 +313,7 @@
       "OidcTokenEndpoint": "URL del endpoint de token OIDC.",
       "OidcUserinfoEndpoint": "URL del endpoint userinfo OIDC.",
       "OidcWellKnown": "URL well-known de OIDC (p. ej. https://issuer/.well-known/openid-configuration).",
-      "PasswordLoginEnabled": "Permite iniciar sesión con correo y contraseña. Desactívalo para exigir OAuth u otros proveedores.",
+      "PasswordLoginEnabled": "Permitir el acceso con contraseña a cuentas que no sean root. Al desactivarlo, esas cuentas deben usar otro método. La recuperación de root con contraseña sigue disponible y requiere TOTP cuando está configurado.",
       "PasswordRegisterEnabled": "Permite que nuevos usuarios se registren con correo y contraseña.",
       "PreConsumedQuota": "Cuota reservada al inicio de la solicitud para evitar abusos. Lo no usado se devuelve tras la facturación.",
       "QuotaForInvitee": "Recompensa de cuota otorgada al invitado después de registrarse.",
@@ -207,18 +322,20 @@
       "QuotaPerUnit": "Relación de conversión para mostrar cuotas como moneda.",
       "QuotaRemindThreshold": "Se notifica a los usuarios cuando la cuota restante baja de este valor.",
       "RegisterEnabled": "Interruptor maestro para los registros. Desactívalo para bloquear nuevos registros.",
+      "ResendAPIKey": "Clave API de Resend (empieza con re_). Se usa cuando el proveedor de correo es Resend, o Auto con una clave configurada. Se almacena de forma segura y nunca se muestra; usa Borrar para eliminar una clave guardada.",
       "RetryTimes": "Reintentos automáticos ante errores transitorios aguas arriba.",
-      "SMTPAccount": "Usuario o correo SMTP usado para autenticarse.",
-      "SMTPFrom": "Dirección del remitente para correos salientes.",
-      "SMTPPort": "Puerto del servidor SMTP (p. ej. 587 para STARTTLS, 465 para SMTPS).",
-      "SMTPServer": "Nombre de host del servidor SMTP.",
-      "SMTPToken": "Contraseña o token SMTP usado para autenticarse (se almacena de forma segura).",
+      "SMTPAccount": "Usuario o correo SMTP usado para autenticarse. Solo se usa con el backend SMTP.",
+      "SMTPFrom": "Dirección del remitente para correos salientes. Con Resend, el dominio debe estar verificado en tu cuenta de Resend.",
+      "SMTPPort": "Puerto del servidor SMTP (p. ej. 587 para STARTTLS, 465 para SMTPS). Solo se usa con el backend SMTP.",
+      "SMTPServer": "Nombre de host del servidor SMTP. Solo se usa con el backend SMTP.",
+      "SMTPToken": "Contraseña o token SMTP usado para autenticarse. Solo se usa con el backend SMTP (se almacena de forma segura).",
       "ServerAddress": "URL base pública del servidor (para enlaces y callbacks).",
       "SystemName": "Nombre del sistema mostrado en la interfaz y correos.",
-      "Theme": "Tema de la UI (default, berry, air, modern).",
+      "Theme": "Tema de la UI (berry, air, modern).",
       "TopUpLink": "Enlace externo para comprar o recargar cuota.",
       "TurnstileCheckEnabled": "Activar Cloudflare Turnstile en acciones críticas (registro/restablecimiento).",
       "TurnstileSecretKey": "Clave secreta de Turnstile usada por el servidor (mantener privada).",
+      "BrowserSentryConfig": "Configuración pública de errores del navegador: JSON con solo dsn y environment (production, staging o development). Una configuración válida se activa automáticamente al recargar la página; deja el campo vacío para desactivarla. Nunca introduzcas tokens de autenticación ni otros secretos.",
       "TurnstileSiteKey": "Clave de sitio Turnstile usada en el frontend.",
       "WeChatAccountQRCodeImageURL": "URL de la imagen del código QR de la cuenta de WeChat mostrada a los usuarios.",
       "WeChatAuthEnabled": "Activa el inicio de sesión con WeChat. Requiere la configuración del servidor WeChat.",
@@ -226,6 +343,22 @@
       "WeChatServerToken": "Token de verificación para la integración con WeChat (se almacena de forma segura)."
     },
     "disabled": "Desactivado",
+    "email_provider": {
+      "auto": "Auto (Resend si hay clave, si no SMTP)",
+      "resend": "Resend (API HTTP)",
+      "smtp": "SMTP"
+    },
+    "email_whitelist": {
+      "add": "Añadir",
+      "duplicate_domain": "El dominio \"{{domain}}\" ya está en la lista.",
+      "duplicate_title": "Dominio duplicado",
+      "empty": "Aún no se han añadido dominios.",
+      "input_aria": "Nuevo dominio de correo",
+      "invalid_domain": "\"{{domain}}\" no es un dominio válido.",
+      "invalid_title": "Dominio inválido",
+      "placeholder": "p. ej. example.com",
+      "remove_aria": "Eliminar {{domain}}"
+    },
     "enabled": "Activado",
     "groups": {
       "authentication": {
@@ -241,8 +374,8 @@
         "title": "Canales y confiabilidad"
       },
       "email": {
-        "description": "Configura el envío de correo saliente.",
-        "title": "Correo (SMTP)"
+        "description": "Configura el envío de correo saliente. Elige entre SMTP y la API HTTP de Resend.",
+        "title": "Correo"
       },
       "links": {
         "description": "Controla los enlaces externos expuestos a los usuarios finales.",
@@ -273,8 +406,17 @@
     "loading": "Cargando opciones...",
     "no_description": "Aún no hay una descripción para esta opción.",
     "no_options": "No hay opciones disponibles o faltan permisos.",
+    "oidc_discovery": {
+      "button": "Obtener endpoints",
+      "failed_title": "Fallo al descubrir OIDC",
+      "invalid_url": "OidcWellKnown debe ser una URL http(s) válida antes de descubrir.",
+      "missing_endpoints": "El documento de descubrimiento no incluye: {{endpoints}}",
+      "success_message": "Se guardaron los endpoints de autorización, token y userinfo.",
+      "success_title": "Endpoints OIDC actualizados"
+    },
     "option_value_aria": "Valor de {{key}}",
     "refresh": "Actualizar",
+    "invalid_json": "JSON no v\u00e1lido. Revisa las comillas, las comas y los corchetes antes de guardar.",
     "save": "Guardar",
     "save_failed": "Error al guardar",
     "saved_message": "{{key}} se actualizó correctamente.",

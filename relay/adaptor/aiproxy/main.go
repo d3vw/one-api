@@ -1,26 +1,25 @@
 package aiproxy
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/common/render"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/constant"
-	"github.com/songquanpeng/one-api/relay/model"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/helper"
+	commonsse "github.com/Laisky/one-api/common/sse"
+	"github.com/Laisky/one-api/common/tracing"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/adaptor/openai_compatible"
+	"github.com/Laisky/one-api/relay/constant"
+	"github.com/Laisky/one-api/relay/model"
 )
 
 // https://docs.aiproxy.io/dev/library#使用已经定制好的知识库进行对话问答
@@ -95,32 +94,47 @@ func streamResponseAIProxyLibrary2OpenAI(c *gin.Context, response *LibraryStream
 func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusCode, *model.Usage) {
 	var usage model.Usage
 	var documents []LibraryDocument
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
-		if atEOF && len(data) == 0 {
-			return 0, nil, nil
-		}
-		if i := strings.Index(string(data), "\n"); i >= 0 {
-			return i + 1, data[0:i], nil
-		}
-		if atEOF {
-			return len(data), data, nil
-		}
-		return 0, nil, nil
-	})
+	lineReader := commonsse.NewLineReader(resp.Body, commonsse.DefaultLineBufferSize)
 
 	common.SetEventStreamHeaders(c)
 
 	lg := gmw.GetLogger(c)
-	for scanner.Scan() {
-		data := scanner.Text()
+	var streamErr error
+	for {
+		line, err := lineReader.Next()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+
+			streamErr = err
+			break
+		}
+
+		if line.Oversized {
+			var aiProxyLibraryResponse LibraryStreamResponse
+			if err := json.NewDecoder(line.Large).Decode(&aiProxyLibraryResponse); err != nil {
+				lg.Error("error unmarshalling oversized stream response", zap.Error(err))
+				continue
+			}
+			if len(aiProxyLibraryResponse.Documents) != 0 {
+				documents = aiProxyLibraryResponse.Documents
+			}
+			response := streamResponseAIProxyLibrary2OpenAI(c, &aiProxyLibraryResponse)
+			if err := openai_compatible.RenderStreamChunkWithBridge(c, response); err != nil {
+				lg.Error("render object data error", zap.Error(err))
+			}
+			continue
+		}
+
+		data := line.Text()
 		if len(data) < 5 || data[:5] != "data:" {
 			continue
 		}
 		data = data[5:]
 
 		var AIProxyLibraryResponse LibraryStreamResponse
-		err := json.Unmarshal([]byte(data), &AIProxyLibraryResponse)
+		err = json.Unmarshal([]byte(data), &AIProxyLibraryResponse)
 		if err != nil {
 			lg.Error("error unmarshalling stream response", zap.Error(err))
 			continue
@@ -129,22 +143,26 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 			documents = AIProxyLibraryResponse.Documents
 		}
 		response := streamResponseAIProxyLibrary2OpenAI(c, &AIProxyLibraryResponse)
-		err = render.ObjectData(c, response)
+		err = openai_compatible.RenderStreamChunkWithBridge(c, response)
 		if err != nil {
 			lg.Error("render object data error", zap.Error(err))
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		lg.Error("error reading stream", zap.Error(err))
+	if streamErr != nil {
+		err := resp.Body.Close()
+		if err != nil {
+			return openai.ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), nil
+		}
+		return openai.ErrorWrapper(streamErr, "read_stream_failed", http.StatusInternalServerError), &usage
 	}
 
 	response := documentsAIProxyLibrary(c, documents)
-	err := render.ObjectData(c, response)
+	err := openai_compatible.RenderStreamChunkWithBridge(c, response)
 	if err != nil {
 		lg.Error("render object data error", zap.Error(err))
 	}
-	render.Done(c)
+	openai_compatible.FinalizeStreamWithBridge(c, &usage)
 
 	err = resp.Body.Close()
 	if err != nil {

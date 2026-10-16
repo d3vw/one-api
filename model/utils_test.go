@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/random"
+	"github.com/Laisky/one-api/common/config"
+	"github.com/Laisky/one-api/common/random"
 )
 
 // TestBatchUpdaterGracefulShutdown verifies that the batch updater properly
@@ -252,4 +252,18 @@ func TestBatchUpdateFlushesAllTypes(t *testing.T) {
 	assert.Equal(t, int64(1100), updatedUser.Quota, "user quota should be increased")
 	assert.Equal(t, int64(50), updatedUser.UsedQuota, "used quota should be updated")
 	assert.Equal(t, 5, updatedUser.RequestCount, "request count should be updated")
+}
+
+// TestValidateOrderClause verifies order clause normalization and whitelisting.
+func TestValidateOrderClause(t *testing.T) {
+	allowed := map[string]string{
+		"id":           "id",
+		"name":         "name",
+		"created_time": "created_at",
+	}
+
+	require.Equal(t, "name asc", ValidateOrderClause(" Name ", "ASC", allowed, "id desc"))
+	require.Equal(t, "created_at desc", ValidateOrderClause("created_time", "desc", allowed, "id desc"))
+	require.Equal(t, "id desc", ValidateOrderClause("invalid", "asc", allowed, "id desc"))
+	require.Equal(t, "id desc", ValidateOrderClause("", "", allowed, "id desc"))
 }

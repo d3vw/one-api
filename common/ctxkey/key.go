@@ -54,10 +54,23 @@ const (
 	// Read widely for billing, logging, and meta.
 	ChannelId = "channel_id"
 
+	// ChannelUUID is the external UUID of the selected channel.
+	// Set in: middleware/distributor after the channel row is selected.
+	// Read by relay metadata and log writers that need client-safe identifiers.
+	ChannelUUID = "channel_uuid"
+
 	// SpecificChannelId indicates the caller explicitly requested a particular channel.
 	// Set in: middleware/auth.TokenAuth via token suffix or :channelid route param (admin-only).
 	// Read in: middleware/distributor to bypass normal selection and use that specific channel.
 	SpecificChannelId = "specific_channel_id"
+
+	// ResponseStateAffinityChannelId records the channel that a Responses request was
+	// pinned to by gateway provider affinity (proposal ST-005). Unlike
+	// SpecificChannelId it is a SOFT preference: it never disables retry/failover, so
+	// an ineligible or unhealthy binding transparently falls back to normal selection.
+	// Set in: middleware/distributor when a referenced gateway response/conversation
+	// resolves to a still-eligible bound channel. Read for observability/tests.
+	ResponseStateAffinityChannelId = "response_state_affinity_channel_id"
 
 	// RequestModel is the model name as requested by the client (e.g., "gpt-4o").
 	// Set in: middleware/auth.TokenAuth (parsed from body/query depending on endpoint) or early in adaptor handlers
@@ -82,6 +95,27 @@ const (
 	// Read in: response handlers that need to inspect the converted structure.
 	ImageRequest = "image_request"
 
+	// OutputImageCount stores the number of output images observed in upstream responses.
+	// Set by: adaptors that parse image outputs (e.g., Gemini inlineData).
+	// Read in: controllers to apply per-image billing for image-capable models.
+	OutputImageCount = "output_image_count"
+	// OutputAudioSeconds stores the total output audio duration in seconds for billing.
+	// Set by: adaptors that parse output audio payloads (e.g., base64 audio responses).
+	// Read in: controllers to apply per-second audio billing when output audio is produced.
+	OutputAudioSeconds = "output_audio_seconds"
+	// OutputAudioTokens stores the output audio token count when per-token billing is required.
+	// Set by: adaptors that parse output audio usage details.
+	// Read in: controllers to apply fallback audio billing when duration is unavailable.
+	OutputAudioTokens = "output_audio_tokens"
+	// OutputVideoSeconds stores the total output video duration in seconds for billing.
+	// Set by: adaptors that parse video generation outputs.
+	// Read in: controllers to apply per-second video billing.
+	OutputVideoSeconds = "output_video_seconds"
+	// OutputVideoResolution stores the output video resolution string (e.g., "1920x1080") for pricing multipliers.
+	// Set by: adaptors that parse video generation outputs.
+	// Read in: controllers to apply resolution-based video pricing multipliers.
+	OutputVideoResolution = "output_video_resolution"
+
 	// WebSearchCallCount stores the number of OpenAI web search tool invocations observed in the upstream
 	// response. Set by adaptors after parsing provider responses and consumed during billing adjustments.
 	WebSearchCallCount = "web_search_call_count"
@@ -92,6 +126,10 @@ const (
 	// ToolInvocationSummary captures per-request built-in tool usage, including counts and billed quota.
 	// Populated by tooling.ApplyBuiltinToolCharges and consumed by billing metadata generation.
 	ToolInvocationSummary = "tool_invocation_summary"
+	// ClaudeToolAllowanceQuota stores the conservative paid server-tool allowance (int64 quota)
+	// admitted for the current Claude Messages attempt. Set by Claude tool admission and added
+	// to the attempt's reservation so a missing upstream tool receipt is never read as free.
+	ClaudeToolAllowanceQuota = "claude_tool_allowance_quota"
 
 	// Group is the user group resolved for the current user (affects routing & ratios).
 	// Set in: middleware/distributor (via model.CacheGetUserGroup).
@@ -118,6 +156,11 @@ const (
 	// Read in: billing and logs.
 	TokenId = "token_id"
 
+	// TokenUUID is the external UUID of the API token used for this request.
+	// Set in: middleware/auth.TokenAuth.
+	// Read by relay metadata and log writers that need client-safe identifiers.
+	TokenUUID = "token_uuid"
+
 	// TokenName is the name/label of the API token used for this request.
 	// Set in: middleware/auth.TokenAuth.
 	// Read in: image controller logs and metrics.
@@ -133,10 +176,16 @@ const (
 	// Read in: controllers to bypass quota checks when true.
 	TokenQuotaUnlimited = "token_quota_unlimited"
 
-	// UserQuota optionally carries the user’s quota for metrics/UI labeling.
-	// Not set by default middleware; controllers typically fetch from cache directly.
-	// Used in: controller/text metrics recording (if present). Treat as optional.
-	UserQuota = "user_quota"
+	// UserObj stores the authenticated *model.User in context.
+	// Set in: middleware/auth (both session and token auth paths).
+	// Read in: downstream handlers to avoid redundant DB/cache lookups for user fields
+	// (username, group, quota, status, etc.).
+	UserObj = "user_obj"
+
+	// UserUUID is the external UUID of the authenticated user.
+	// Set in: middleware/auth for session and token authentication.
+	// Read by relay metadata and log writers that need client-safe identifiers.
+	UserUUID = "user_uuid"
 
 	// BaseURL is the provider base URL resolved from the selected channel.
 	// Set in: middleware/distributor from channel.GetBaseURL().
@@ -145,13 +194,21 @@ const (
 
 	// AvailableModels is the CSV of models allowed by the API token (token.Models).
 	// Set in: middleware/auth.TokenAuth when token has model restrictions.
-	// Read in: controller/model.GetUserAvailableModels to build filtered model lists.
+	// Read in: controller/model.filterAbilitiesByTokenAllowList (scopes GET /v1/models
+	// and GET /v1/models/:model to what the key may invoke),
+	// controller/model.GetAvailableModelsByToken, and controller/user.GetTokenInfo.
+	// Absent means the token is unrestricted -- never treat absence as "deny all".
 	AvailableModels = "available_models"
 
 	// KeyRequestBody caches the raw request body bytes for reuse (avoid double read).
 	// Set in: common/gin.go GetRequestBody and UnmarshalBodyReusable.
 	// Read in: controllers (e.g., response/claude_messages) for debugging/logging.
 	KeyRequestBody = gin.BodyBytesKey
+
+	// ClientRequestPayloadLogged marks whether the inbound client payload has already been logged.
+	// Set in: common.LogClientRequestPayload.
+	// Read in: common.LogClientRequestPayload to avoid duplicate request-body logs in middleware/controllers.
+	ClientRequestPayloadLogged = "client_request_payload_logged"
 
 	// AsyncTaskRequestMetadata stores a sanitized snapshot of asynchronous task request parameters (e.g., /v1/videos POST payload).
 	// Set in: RelayVideoHelper after parsing the incoming request.
@@ -168,10 +225,22 @@ const (
 	// Read widely anywhere Meta is needed (billing, adaptors, response handling).
 	Meta = "meta"
 
+	// EmbeddingPromptTokensDetails stores preflight embedding modality token details.
+	// Set in: text/response controllers after provider-side token counting.
+	// Read in: embedding adaptors and quota billing to preserve multimodal costs.
+	EmbeddingPromptTokensDetails = "embedding_prompt_tokens_details"
+
 	// RateLimit is the per-channel request-per-minute limit (integer).
 	// Set in: middleware/distributor based on channel.RateLimit (or 0 if disabled).
 	// Read in: middleware/rate-limit to enforce QPS/RPM limits.
 	RateLimit = "rate_limit"
+
+	// RateLimitMark identifies which limiter rejected the request, using the
+	// limiter's short mark ("GW", "GA", "CT", "DW", "UP", "GR", "CV", "CR", "LB").
+	// Set in: middleware/rate-limit (setRateLimitExceededHeaders) on every 429 abort.
+	// Read in: middleware/rate_limit_prometheus to label the hit counter with a
+	// bounded limit type instead of the client IP.
+	RateLimitMark = "rate_limit_mark"
 
 	// ClaudeMessagesConversion flags that this request/response should be converted
 	// between Claude Messages API and another provider format.
@@ -201,6 +270,12 @@ const (
 	// Read in: controller/claude_messages to choose passthrough paths.
 	ClaudeDirectPassthrough = "claude_direct_passthrough"
 
+	// ClaudeToolSearchEnabled marks that the current Claude request includes Anthropic
+	// Tool Search built-ins and should attach corresponding Anthropic beta headers.
+	// Set in: anthropic adaptor during Claude request conversion.
+	// Read in: anthropic adaptor SetupRequestHeader.
+	ClaudeToolSearchEnabled = "claude_tool_search_enabled"
+
 	// ConversationId is a deterministic id derived from messages for Claude "thinking"
 	// signature caching and response verification.
 	// Set in: anthropic adaptor when building/thinking with signatures.
@@ -217,6 +292,19 @@ const (
 	// (non-streaming paths). Set by conversion helpers (e.g., openai_compatible, gemini adaptor).
 	// Read in: controller/claude_messages to return converted responses.
 	ConvertedResponse = "converted_response"
+
+	// ResponseAPIUpstreamID carries the raw upstream Responses id (resp_...) observed
+	// when a Chat Completions or Claude Messages request was served by a
+	// Responses-format upstream. It is set by the openai Chat/Claude<-Responses render
+	// handlers so the controller can record a continuation checkpoint against that
+	// upstream handle (ST-022, stateless-client optimization). It is an internal
+	// gateway handle and must never be surfaced to the client.
+	ResponseAPIUpstreamID = "response_api_upstream_id"
+
+	// ResponseAPIAssistantMessage carries the rendered assistant turn (as the client
+	// will echo it back on its next stateless request) so the checkpoint key covers
+	// the full downstream-visible transcript, not only the request messages (ST-022).
+	ResponseAPIAssistantMessage = "response_api_assistant_message"
 
 	// SkipAdaptorResponseBodyLog suppresses verbose adaptor-level upstream body logging when the
 	// controller already captured and will emit a debug preview. This avoids duplicate payload logs
@@ -245,6 +333,20 @@ const (
 	// before flushing them to the client.
 	ResponseStreamRewriteHandler = "response_stream_rewrite_handler"
 
+	// ToolNameSanitizeMap stores a per-request bidirectional rename table produced when
+	// tool/function names are sanitized for strict upstream validators (DeepSeek, OpenAI,
+	// Anthropic — all of which enforce `^[a-zA-Z0-9_-]+$`). The value is a map[string]string
+	// keyed by the sanitized name and yielding the original client-provided name. Response
+	// handlers consult this map to restore original names on
+	// `choices[].message.tool_calls[].function.name` (non-stream) and
+	// `choices[].delta.tool_calls[].function.name` (stream) before forwarding to the client,
+	// so the round-trip stays transparent to MCP-namespaced names like `server.tool`.
+	// Set in: relay/adaptor/common/toolnamesafe.SanitizeRequestToolNames.
+	// Read in: relay/adaptor/openai_compatible.Handler / UnifiedStreamProcessing and
+	// relay/adaptor/openai.Handler / StreamHandler / relay/adaptor/anthropic handlers when
+	// restoring names.
+	ToolNameSanitizeMap = "tool_name_sanitize_map"
+
 	// ResponseFormat is used by image APIs to carry desired output format when posted via JSON.
 	// Set in: image controller from request payload.
 	// Read in: image controller to format the response properly.
@@ -255,8 +357,67 @@ const (
 	// Read in: streaming adaptors to record completion progress and enforce quota limits mid-stream.
 	StreamingQuotaTracker = "streaming_quota_tracker"
 
+	// UpstreamRequestPossiblyForwarded indicates the request may already have been
+	// forwarded to upstream (or accepted by upstream transport). Controllers use this
+	// to apply conservative no-underbilling policy on ambiguous failures by avoiding
+	// automatic pre-consume refunds once forwarding has started.
+	UpstreamRequestPossiblyForwarded = "upstream_request_possibly_forwarded"
+
 	// APIFormat is the detected API format of the request (OpenAI, Claude, Response API).
 	// Set in: middleware/api_format_detect.
 	// Read in: metrics for labeling.
 	APIFormat = "api_format"
+
+	// BillingReconciled is set to true when post-billing or refund has been completed
+	// for pre-consumed quota. Used by the billing audit safety net to detect leaked quota.
+	// Set in: billing.PostConsumeQuotaDetailed, returnPreConsumedQuotaConservative.
+	// Read in: billing audit defer in relay handlers.
+	BillingReconciled = "billing_reconciled"
+
+	// PreConsumedQuotaAmount stores the pre-consumed quota amount for billing audit.
+	// Set in: preConsumeQuota, preConsumeResponseAPIQuota, preConsumeClaudeMessagesQuota.
+	// Read in: billing audit defer in relay handlers.
+	PreConsumedQuotaAmount = "pre_consumed_quota_amount"
+
+	// RealtimeSpendGate stores the prepaid realtime.SpendGate of a native Live
+	// session. Set in: RelayRealtime after the admission reservation.
+	// Read in: the Gemini Live transport before forwarding any billable frame.
+	RealtimeSpendGate = "realtime_spend_gate"
+
+	// PreConsumedQuotaRefundClaimed means an explicit media rollback already owns
+	// this attempt's refund, including while its detached write is pending. A
+	// cross-channel retry must not schedule a second refund of the same hold.
+	// Set/reset only on the request goroutine, never from detached billing work.
+	PreConsumedQuotaRefundClaimed = "pre_consumed_quota_refund_claimed"
+
+	// ProvisionalLogId stores the database ID of the provisional consume log entry
+	// created at pre-consume time. Post-billing uses this to reconcile the log
+	// with actual usage data.
+	ProvisionalLogId = "provisional_log_id"
+
+	// UpstreamRequestId stores the provider's own request identifier for the
+	// attempt that was just made, when upstream returns one. It is the handle an
+	// operator needs to reconcile an estimated charge against provider records.
+	// Set in: relay/adaptor/typesafe when reading an upstream response.
+	// Read in: relay/controller settlement when writing the consume log.
+	UpstreamRequestId = "upstream_request_id"
+
+	// Identity holds the common/identity.Set bound for this request (user + token
+	// + channel references, each carrying id + uuid + name).
+	// Set in: common/identity.Bind, driven by middleware/auth and middleware/distributor.
+	// Read in: error funnels and any handler that needs identity without a lookup.
+	Identity = "identity"
+
+	// TraceRecorder holds the *tracing.Recorder accumulating this request's
+	// trace document in memory. Set in: middleware.TracingMiddleware. Read in:
+	// common/tracing lifecycle helpers, which mutate it instead of issuing a
+	// SELECT plus UPDATE per lifecycle mark.
+	TraceRecorder = "trace_recorder"
+
+	// BaseLogger holds the pristine request logger captured before any identity
+	// field was bound, so common/identity.Bind can REBUILD the logger instead of
+	// appending a duplicate channel_id when the channel changes on a relay retry.
+	// Set in: common/identity.BindBase, driven by middleware.RequestId.
+	// Read in: common/identity.Bind only.
+	BaseLogger = "base_logger"
 )

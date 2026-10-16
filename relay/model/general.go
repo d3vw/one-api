@@ -51,9 +51,12 @@ type GeneralOpenAIRequest struct {
 	// https://platform.openai.com/docs/api-reference/chat/create
 	Messages []Message `json:"messages,omitempty"`
 	Model    string    `json:"model,omitempty"`
-	Arn      string    `json:"arn,omitempty"` // for aws arn
-	Store    *bool     `json:"store,omitempty"`
-	Metadata any       `json:"metadata,omitempty"`
+	// ExtraBody stores allowlisted provider-specific parameters that should be
+	// merged into the upstream root payload without overriding explicit fields.
+	ExtraBody map[string]any `json:"extra_body,omitempty"`
+	Arn       string         `json:"arn,omitempty"` // for aws arn
+	Store     *bool          `json:"store,omitempty"`
+	Metadata  any            `json:"metadata,omitempty"`
 	// FrequencyPenalty is a number between -2.0 and 2.0 that penalizes
 	// new tokens based on their existing frequency in the text so far,
 	// default is 0.
@@ -70,8 +73,11 @@ type GeneralOpenAIRequest struct {
 	// default to 1.
 	N *int `json:"n,omitempty" binding:"omitempty,min=0"`
 	// ReasoningEffort constrains effort on reasoning for reasoning models, reasoning models only.
-	// Supported values: low, medium, high, minimal (GPT-5 series also supports "minimal")
-	ReasoningEffort *string `json:"reasoning_effort,omitempty" binding:"omitempty,oneof=low medium high minimal"`
+	// The binding is the union of effort vocabularies across providers; per-model
+	// validation narrows it downstream (e.g. Qwen uses "default", the GPT-5.6
+	// family adds "xhigh"/"max", grok/gemini use "none", and GPT-5 advertises
+	// the legacy "minimal" alias; DeepSeek accepts "ultra").
+	ReasoningEffort *string `json:"reasoning_effort,omitempty" binding:"omitempty,oneof=none default minimal low medium high xhigh max ultra"`
 	// Verbosity hints the model to be more or less expansive in its replies (GPT-5 series).
 	// Supported values: low, medium, high
 	Verbosity *string `json:"verbosity,omitempty" binding:"omitempty,oneof=low medium high"`
@@ -80,7 +86,8 @@ type GeneralOpenAIRequest struct {
 	Prediction any      `json:"prediction,omitempty"`
 	Audio      *Audio   `json:"audio,omitempty"`
 	// PresencePenalty is a number between -2.0 and 2.0 that penalizes
-	// new tokens based on whether they appear in the text so far, default is 0.
+	// new tokens based on whether they appear in the text so far,
+	// default is 0.
 	PresencePenalty  *float64        `json:"presence_penalty,omitempty" binding:"omitempty,min=-2,max=2"`
 	ResponseFormat   *ResponseFormat `json:"response_format,omitempty"`
 	Seed             float64         `json:"seed,omitempty"`
@@ -121,7 +128,8 @@ type GeneralOpenAIRequest struct {
 	// -------------------------------------
 	// Anthropic
 	// -------------------------------------
-	Thinking *Thinking `json:"thinking,omitempty"`
+	Thinking     *Thinking       `json:"thinking,omitempty"`
+	OutputConfig json.RawMessage `json:"output_config,omitempty"`
 	// -------------------------------------
 	// Response API
 	// -------------------------------------
@@ -129,8 +137,10 @@ type GeneralOpenAIRequest struct {
 }
 
 type OpenAIResponseReasoning struct {
-	// Effort defines the reasoning effort level
-	Effort *string `json:"effort,omitempty" binding:"omitempty,oneof=low medium high"`
+	// Effort defines the reasoning effort level. The binding is the union across
+	// providers; per-model validation narrows it downstream (Qwen uses
+	// "default", the GPT-5.6 family adds "xhigh"/"max", and DeepSeek accepts "ultra").
+	Effort *string `json:"effort,omitempty" binding:"omitempty,oneof=none default minimal low medium high xhigh max ultra"`
 	// Summary defines whether to include a summary of the reasoning
 	Summary *string `json:"summary,omitempty" binding:"omitempty,oneof=auto concise detailed"`
 }
@@ -176,9 +186,23 @@ type UserLocationApproximate struct {
 }
 
 // https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking#implementing-extended-thinking
+// ThinkingBlockBinding controls how Anthropic handles replayed thinking blocks
+// whose conversation prefix no longer matches the prefix they were generated from.
+type ThinkingBlockBinding struct {
+	PrefixMismatchBehavior string `json:"prefix_mismatch_behavior,omitempty" binding:"omitempty,oneof=error drop_block"`
+}
+
 type Thinking struct {
-	Type         string `json:"type"`
-	BudgetTokens int    `json:"budget_tokens" binding:"omitempty,min=1024"`
+	// ExtraFields retains provider-specific controls without losing unknown JSON values.
+	ExtraFields  map[string]json.RawMessage `json:"-"`
+	Type         string                     `json:"type"`
+	BudgetTokens *int                       `json:"budget_tokens,omitempty" binding:"omitempty,min=1024"`
+	BlockBinding *ThinkingBlockBinding      `json:"block_binding,omitempty"`
+}
+
+// IntPtr is a helper to create a pointer to an int value.
+func IntPtr(v int) *int {
+	return &v
 }
 
 func (r GeneralOpenAIRequest) ParseInput() []string {
@@ -219,7 +243,12 @@ type OpenaiImageEditRequest struct {
 // ClaudeRequest represents a Claude Messages API request
 // This is a flexible structure that can handle both simple and complex content
 type ClaudeRequest struct {
-	Model         string          `json:"model" binding:"required"`
+	CompatibilityModel string          `json:"-"`
+	OutputConfig       json.RawMessage `json:"output_config,omitempty"`
+	Model              string          `json:"model" binding:"required"`
+	// ExtraBody stores allowlisted provider-specific parameters that should be
+	// merged into the upstream root payload after Claude-to-OpenAI conversion.
+	ExtraBody     map[string]any  `json:"extra_body,omitempty"`
 	MaxTokens     int             `json:"max_tokens" binding:"required"`
 	Messages      []ClaudeMessage `json:"messages" binding:"required"`
 	System        any             `json:"system,omitempty"`
@@ -242,10 +271,14 @@ type ClaudeMessage struct {
 
 // ClaudeTool represents a tool definition in the Claude Messages API
 type ClaudeTool struct {
-	Type        string `json:"type,omitempty"`
-	Name        string `json:"name" binding:"required"`
-	Description string `json:"description,omitempty"`
-	InputSchema any    `json:"input_schema,omitempty"`
+	Type         string `json:"type,omitempty"`
+	Name         string `json:"name" binding:"required"`
+	Description  string `json:"description,omitempty"`
+	InputSchema  any    `json:"input_schema,omitempty"`
+	DeferLoading *bool  `json:"defer_loading,omitempty"`
+	// TrustedDeferredLoading is set only for server-injected native MCP tools.
+	// Caller JSON cannot establish provenance or change admission authority.
+	TrustedDeferredLoading bool `json:"-"`
 }
 
 // Claude Messages API Response Types
@@ -270,6 +303,15 @@ type ClaudeContent struct {
 }
 
 type ClaudeUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens              int                  `json:"input_tokens"`
+	OutputTokens             int                  `json:"output_tokens"`
+	CacheReadInputTokens     int                  `json:"cache_read_input_tokens,omitempty"`
+	CacheCreationInputTokens int                  `json:"cache_creation_input_tokens,omitempty"`
+	CacheCreation            *ClaudeCacheCreation `json:"cache_creation,omitempty"`
+}
+
+// ClaudeCacheCreation stores Claude cache creation token buckets for different TTL windows.
+type ClaudeCacheCreation struct {
+	Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens,omitempty"`
+	Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens,omitempty"`
 }

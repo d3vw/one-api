@@ -5,8 +5,12 @@
         "add": "添加",
         "cancel": "取消",
         "create": "创建服务器",
+        "sync": "立即同步",
+        "sync_in_progress": "同步中…",
         "update": "更新服务器"
       },
+      "description_add": "添加新的 MCP 服务器，并配置其工具的暴露方式。",
+      "description_edit": "更新此 MCP 服务器及其暴露的工具配置。",
       "fields": {
         "api_key": "API 密钥",
         "auth_type": "认证类型",
@@ -37,8 +41,8 @@
         "tool_pricing_placeholder": "{\n  \"web_search\": { \"usd_per_call\": 0.002 },\n  \"code_interpreter\": { \"quota_per_call\": 1000 }\n}",
         "tool_search": "搜索工具...",
         "tool_whitelist": "工具白名单",
-        "tool_whitelist_empty": "未选择任何工具",
-        "tool_whitelist_help": "只有在这里列出的工具会被启用。",
+        "tool_whitelist_empty": "允许所有未被其他策略禁止的工具",
+        "tool_whitelist_help": "留空表示允许所有未被其他策略禁止的已同步工具，包括后续同步新增的工具。非空白名单只允许列出的工具；黑名单始终优先。",
         "tool_whitelist_none": "暂无同步工具",
         "tool_whitelist_placeholder": "工具名称",
         "tool_whitelist_selected": "已选工具 ({{count}})"
@@ -46,7 +50,9 @@
       "notifications": {
         "load_failed": "加载 MCP 服务器失败",
         "save_failed": "保存失败",
-        "save_success": "已保存"
+        "save_success": "已保存",
+        "sync_failed": "同步失败：{{message}}",
+        "sync_success": "已从上游同步 {{count}} 个工具"
       },
       "pricing": {
         "invalid": "工具定价 JSON 格式无效",
@@ -56,6 +62,10 @@
       "title_edit": "编辑 MCP 服务器",
       "tools": {
         "title": "已同步工具"
+      },
+      "validation": {
+        "base_url_required": "基础 URL 不能为空",
+        "name_required": "名称不能为空"
       }
     },
     "list": {
@@ -73,6 +83,7 @@
         "actions": "操作",
         "auth_type": "认证类型",
         "base_url": "基础 URL",
+        "id": "ID",
         "last_sync": "最近同步",
         "name": "名称",
         "priority": "优先级",
@@ -84,7 +95,7 @@
       "labels": {
         "never": "从不"
       },
-      "search_placeholder": "搜索 MCP 服务器...",
+      "search_placeholder": "按名称、URL 或 UUID 搜索 MCP 服务器...",
       "subtitle": "管理 MCP 服务器注册与工具同步",
       "title": "MCP 服务器"
     },

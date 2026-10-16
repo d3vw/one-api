@@ -11,7 +11,8 @@ import (
 
 	"github.com/Laisky/errors/v2"
 
-	"github.com/songquanpeng/one-api/model"
+	"github.com/Laisky/one-api/common/identity"
+	"github.com/Laisky/one-api/model"
 )
 
 // ToolPolicySnapshot captures policy and pricing decisions for a MCP tool.
@@ -60,12 +61,17 @@ func ResolveTools(server *model.MCPServer, tools []*model.MCPTool, channelBlackl
 			continue
 		}
 
+		// Empty server whitelist = no whitelist filter (allow all subject to
+		// blacklists). Treating empty as deny-all would break the common case
+		// where a freshly synced server has no whitelist configured — sync
+		// itself never populates ToolWhitelist, so requiring an explicit
+		// whitelist would silently hide every tool from /mcp tools/list and
+		// from chat-completion tool aggregation. See issue #340.
 		allowed := true
-		if len(serverWhitelist) == 0 {
-			allowed = false
-		}
-		if _, ok := serverWhitelist[name]; !ok {
-			allowed = false
+		if len(serverWhitelist) > 0 {
+			if _, ok := serverWhitelist[name]; !ok {
+				allowed = false
+			}
 		}
 		if _, ok := serverBlacklist[name]; ok {
 			allowed = false
@@ -105,7 +111,7 @@ func BuildToolCandidates(servers []*model.MCPServer, toolsByServer map[int][]*mo
 
 	normalizedSignature, err := normalizeSignature(signature)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "normalize mcp tool signature")
 	}
 
 	candidates := make([]ToolCandidate, 0)
@@ -119,7 +125,9 @@ func BuildToolCandidates(servers []*model.MCPServer, toolsByServer map[int][]*mo
 		}
 		resolved, err := ResolveTools(server, tools, channelBlacklist, userBlacklist, allowedTools)
 		if err != nil {
-			return nil, err
+			return nil, identity.Tag(
+				errors.Wrapf(err, "resolve tools for server %d", server.Id),
+				server.Ref())
 		}
 		for _, entry := range resolved {
 			if !entry.Policy.Allowed || entry.Tool == nil {
@@ -191,7 +199,7 @@ func SignatureFromJSON(raw string) (string, error) {
 		return "", nil
 	}
 	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+	if err := DecodeJSON([]byte(trimmed), &parsed); err != nil {
 		return "", errors.Wrap(err, "parse tool signature json")
 	}
 	if parsed == nil {
@@ -204,7 +212,7 @@ func SignatureFromJSON(raw string) (string, error) {
 func CanonicalizeJSON(value any) (string, error) {
 	var buf bytes.Buffer
 	if err := writeCanonicalJSON(&buf, value); err != nil {
-		return "", err
+		return "", errors.Wrap(err, "write canonical JSON")
 	}
 	return buf.String(), nil
 }
@@ -220,7 +228,7 @@ func writeCanonicalJSON(buf *bytes.Buffer, value any) error {
 	}
 	if raw, ok := value.(json.RawMessage); ok {
 		var parsed any
-		if err := json.Unmarshal(raw, &parsed); err != nil {
+		if err := DecodeJSON(raw, &parsed); err != nil {
 			return errors.Wrap(err, "parse raw json")
 		}
 		return writeCanonicalJSON(buf, parsed)
@@ -253,7 +261,7 @@ func writeCanonicalJSON(buf *bytes.Buffer, value any) error {
 			buf.Write(encodedKey)
 			buf.WriteByte(':')
 			if err := writeCanonicalJSON(buf, val.MapIndex(key).Interface()); err != nil {
-				return err
+				return errors.Wrap(err, "write canonical JSON map value")
 			}
 		}
 		buf.WriteByte('}')
@@ -265,7 +273,7 @@ func writeCanonicalJSON(buf *bytes.Buffer, value any) error {
 				buf.WriteByte(',')
 			}
 			if err := writeCanonicalJSON(buf, val.Index(i).Interface()); err != nil {
-				return err
+				return errors.Wrap(err, "write canonical JSON array element")
 			}
 		}
 		buf.WriteByte(']')

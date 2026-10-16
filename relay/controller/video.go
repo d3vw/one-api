@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -17,28 +16,34 @@ import (
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/graceful"
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing"
-	billingratio "github.com/songquanpeng/one-api/relay/billing/ratio"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/pricing"
-	"github.com/songquanpeng/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/graceful"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/common/tracing"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/asyncvideo"
+	"github.com/Laisky/one-api/relay/billing"
+	billingratio "github.com/Laisky/one-api/relay/billing/ratio"
+	metalib "github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/pricing"
 )
 
 // RelayVideoHelper handles OpenAI /v1/videos requests, performing quota accounting
 // based on per-second pricing while proxying the raw payload to the upstream channel.
 func RelayVideoHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	if c.Request.Method != http.MethodPost {
-		return RelayProxyHelper(c, relaymode.Videos)
+		if strings.TrimSuffix(c.Request.URL.Path, "/") == "/v1/videos" {
+			return openai.ErrorWrapper(errors.New("owner-scoped legacy video collections are not supported"), "unsupported_video_collection", http.StatusNotImplemented)
+		}
+		// Task ownership and channel binding are checked by BindAsyncTaskChannel
+		// on the video routes. Retrieval/deletion does not create another paid job;
+		// it must not be confused with the public arbitrary-target proxy endpoint.
+		return relayUnmeteredRequest(c)
 	}
 
 	ctx := gmw.Ctx(c)
@@ -64,8 +69,33 @@ func RelayVideoHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		originalRequestedModel = videoRequest.Model
 	}
 
+	meta.OriginModelName = videoRequest.Model
+	meta.ActualModelName = metalib.GetMappedModelName(videoRequest.Model, meta.ModelMapping)
+	meta.EnsureActualModelName(videoRequest.Model)
+	videoRequest.Model = meta.ActualModelName
+	metalib.Set2Context(c, meta)
+
+	ad := relay.GetAdaptor(meta.APIType)
+	if ad == nil {
+		return openai.ErrorWrapper(errors.Errorf("invalid api type: %d", meta.APIType), "invalid_api_type", http.StatusBadRequest)
+	}
+	ad.Init(meta)
+	if _, durable := ad.(asyncvideo.Provider); durable {
+		return openai.ErrorWrapper(errors.New("native async video requires the durable task controller"), "unsupported_video_protocol", http.StatusBadRequest)
+	}
+
+	inputImages := 0
+	if preparer, ok := ad.(adaptor.VideoRequestPreparer); ok {
+		var err error
+		inputImages, err = preparer.PrepareVideoRequest(c, videoRequest)
+		if err != nil {
+			return openai.ErrorWrapper(err, "invalid_video_request", http.StatusBadRequest)
+		}
+	}
+
 	requestSnapshot := map[string]any{
-		"model": originalRequestedModel,
+		"model":        originalRequestedModel,
+		"input_images": inputImages,
 	}
 	if trimmedPrompt := strings.TrimSpace(videoRequest.Prompt); trimmedPrompt != "" {
 		runes := []rune(trimmedPrompt)
@@ -90,83 +120,112 @@ func RelayVideoHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	requestSnapshot["path"] = c.Request.URL.Path
 	c.Set(ctxkey.AsyncTaskRequestMetadata, requestSnapshot)
 
-	meta.OriginModelName = videoRequest.Model
-	meta.ActualModelName = metalib.GetMappedModelName(videoRequest.Model, meta.ModelMapping)
-	meta.EnsureActualModelName(videoRequest.Model)
-	videoRequest.Model = meta.ActualModelName
-	metalib.Set2Context(c, meta)
-
 	durationSeconds := videoRequest.RequestedDurationSeconds()
-	if durationSeconds <= 0 {
-		return openai.ErrorWrapper(errors.New("seconds must be positive for video generation"), "invalid_video_duration", http.StatusBadRequest)
-	}
-	resolutionKey := videoRequest.RequestedResolution()
 
-	var channelVideoOverride *adaptor.VideoPricingConfig
+	var channelModelConfigs map[string]model.ModelConfigLocal
 	if channelModel, ok := c.Get(ctxkey.ChannelModel); ok {
 		if channel, ok := channelModel.(*model.Channel); ok {
-			if cfg := channel.GetModelPriceConfig(meta.ActualModelName); cfg != nil && cfg.Video != nil {
-				channelVideoOverride = convertVideoLocalToAdaptor(cfg.Video)
-			}
+			channelModelConfigs = channel.GetModelPriceConfigsWithContext(gmw.Ctx(c))
 		}
 	}
 
-	pricingAdaptor := relay.GetAdaptor(meta.APIType)
-	videoPricing := pricing.GetVideoPricingWithThreeLayers(meta.ActualModelName, channelVideoOverride, pricingAdaptor)
-	if videoPricing == nil {
-		return openai.ErrorWrapper(errors.Errorf("video pricing missing for model %s", meta.ActualModelName), "video_pricing_missing", http.StatusBadRequest)
+	pricingAdaptor := resolvePricingAdaptor(meta)
+	resolvedCfg, ok := pricing.ResolveModelConfig(meta.ActualModelName, channelModelConfigs, pricingAdaptor, meta.StartTime)
+	if !ok {
+		resolvedCfg, ok = pricing.ResolveModelConfig(meta.ActualModelName, nil, pricingAdaptor, meta.StartTime)
 	}
 
-	multiplier := videoPricing.EffectiveMultiplier(resolutionKey)
-	costUsd := videoPricing.PerSecondUsd * multiplier * durationSeconds
 	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
-	usedQuota := max(int64(math.Ceil(costUsd*billingratio.QuotaPerUsd*groupRatio)), 0)
+
+	// Per-call video models (e.g. Zhipu Vidu) are billed as a flat price per
+	// invocation. The upstream fixes the clip duration, so the client is not
+	// required to send `seconds` for these models.
+	providerCfg, providerHasConfig := pricing.ResolveModelConfig(meta.ActualModelName, nil, pricingAdaptor, meta.StartTime)
+	var perCallQuota *int64
+	if ok && resolvedCfg.PerCall != nil {
+		value, err := decimalQuotaRate(1000, resolvedCfg.PerCall.UsdPerThousandCalls, billingratio.QuotaPerUsd, groupRatio)
+		if err != nil {
+			return openai.ErrorWrapper(err, "invalid_video_pricing", http.StatusBadRequest)
+		}
+		perCallQuota = &value
+	} else if providerHasConfig && providerCfg.PerCall != nil && resolvedCfg.Video == nil {
+		// A scalar administrator override for a per-call model is quota/call,
+		// not quota/token and not a reason to fall back to per-second pricing.
+		var value int64
+		var err error
+		if resolvedCfg.Ratio != 0 {
+			value, err = decimalQuotaProduct(resolvedCfg.Ratio, groupRatio)
+		} else {
+			// Metadata alone must not turn a paid provider task into a free
+			// invocation. Explicit PerCall={} remains the way to configure free.
+			value, err = decimalQuotaRate(1000, providerCfg.PerCall.UsdPerThousandCalls, billingratio.QuotaPerUsd, groupRatio)
+		}
+		if err != nil {
+			return openai.ErrorWrapper(err, "invalid_video_pricing", http.StatusBadRequest)
+		}
+		perCallQuota = &value
+	}
+
+	var videoPricing *adaptor.VideoPricingConfig
+	var multiplier float64
+	logContent := ""
+	usedQuota := int64(0)
+	if perCallQuota != nil {
+		usedQuota = *perCallQuota
+		logContent = fmt.Sprintf("video per-call quota %d, group rate %.2f", usedQuota, groupRatio)
+	} else {
+		if durationSeconds <= 0 {
+			return openai.ErrorWrapper(errors.New("seconds must be positive for video generation"), "invalid_video_duration", http.StatusBadRequest)
+		}
+		if ok && resolvedCfg.Video != nil && resolvedCfg.Video.HasData() {
+			videoPricing = resolvedCfg.Video
+		}
+		if videoPricing == nil {
+			return openai.ErrorWrapper(errors.Errorf("video pricing missing for model %s", meta.ActualModelName), "video_pricing_missing", http.StatusBadRequest)
+		}
+		resolutionKey := videoRequest.RequestedResolution()
+		multiplier = videoPricing.EffectiveMultiplier(resolutionKey)
+		var quotaErr error
+		usedQuota, quotaErr = videoQuota(videoPricing.PerSecondUsd, multiplier, durationSeconds, videoPricing.InputImageUsd, inputImages, groupRatio)
+		if quotaErr != nil {
+			return openai.ErrorWrapper(quotaErr, "invalid_video_pricing", http.StatusBadRequest)
+		}
+		logContent = fmt.Sprintf("video seconds %.2f, usd %.3f, multiplier %.2f, input images %d at usd %.4f, group rate %.2f", durationSeconds, videoPricing.PerSecondUsd, multiplier, inputImages, videoPricing.InputImageUsd, groupRatio)
+	}
 
 	tokenId := c.GetInt(ctxkey.TokenId)
 	userId := meta.UserId
 	channelId := meta.ChannelId
 	tokenName := meta.TokenName
 
-	preConsumedQuota := int64(0)
-	userQuota, err := model.CacheGetUserQuota(ctx, userId)
-	if err != nil {
-		return openai.ErrorWrapper(err, "get_user_quota_failed", http.StatusInternalServerError)
+	preConsumedQuota, reserveErr := reservePaidRequestQuota(c, meta, usedQuota, "video_preconsume")
+	if reserveErr != nil {
+		return reserveErr
 	}
-
-	if usedQuota > 0 {
-		if userQuota-usedQuota < 0 {
-			return openai.ErrorWrapper(errors.New("user quota is not enough"), "insufficient_user_quota", http.StatusForbidden)
-		}
-		if err := model.CacheDecreaseUserQuota(ctx, userId, usedQuota); err != nil {
-			return openai.ErrorWrapper(err, "decrease_user_quota_failed", http.StatusInternalServerError)
-		}
-
-		tokenQuota := c.GetInt64(ctxkey.TokenQuota)
-		tokenQuotaUnlimited := c.GetBool(ctxkey.TokenQuotaUnlimited)
-		preConsumedQuota = usedQuota
-		if userQuota > 100*usedQuota && (tokenQuotaUnlimited || tokenQuota > 100*usedQuota) {
-			preConsumedQuota = 0
-		}
-		if preConsumedQuota > 0 {
-			if err := model.PreConsumeTokenQuota(ctx, tokenId, preConsumedQuota); err != nil {
-				return openai.ErrorWrapper(err, "pre_consume_token_quota_failed", http.StatusForbidden)
-			}
-		}
+	if preConsumedQuota > 0 {
+		markPreConsumed(c, preConsumedQuota)
+		defer billingAuditSafetyNet(c)
+		provisionalLogId := recordProvisionalLog(c, meta, userVisibleModelName(meta, videoRequest.Model), preConsumedQuota)
+		c.Set(ctxkey.ProvisionalLogId, provisionalLogId)
 	}
 
 	succeed := false
 	requestId := c.GetString(ctxkey.RequestId)
 	traceId := tracing.GetTraceID(c)
+	provLogID := c.GetInt(ctxkey.ProvisionalLogId)
 
 	defer func() {
 		if !succeed {
+			markBillingReconciled(c)
 			if preConsumedQuota > 0 {
-				quotaToReturn := preConsumedQuota
-				graceful.GoCritical(ctx, "videoRollbackPreConsumed", func(bgctx context.Context) {
-					if err := model.PostConsumeTokenQuota(bgctx, tokenId, -quotaToReturn); err != nil {
-						gmw.GetLogger(bgctx).Error("error rolling back pre-consumed quota", zap.Error(err))
-					}
-				})
+				goVideoRollbackPreConsumed(c, tokenId, preConsumedQuota)
+			}
+			if provLogID > 0 {
+				if err := model.ReconcileConsumeLog(ctx, provLogID, 0,
+					"upstream error, refunded", 0, 0, 0, nil); err != nil {
+					lg.Warn("failed to reconcile provisional log on error",
+						zap.Error(err), zap.Int("provisional_log_id", provLogID))
+				}
 			}
 			if usedQuota > 0 {
 				if err := model.UpdateUserRequestCostQuotaByRequestID(userId, requestId, 0); err != nil {
@@ -177,12 +236,14 @@ func RelayVideoHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		}
 
 		quotaDelta := usedQuota - preConsumedQuota
-		logContent := fmt.Sprintf("video seconds %.2f, usd %.3f, multiplier %.2f, group rate %.2f", durationSeconds, videoPricing.PerSecondUsd, multiplier, groupRatio)
 		entry := &model.Log{
 			UserId:      userId,
+			UserUUID:    model.StringPtrIfNotEmpty(meta.UserUUID),
 			ChannelId:   channelId,
-			ModelName:   meta.ActualModelName,
+			ChannelUUID: model.StringPtrIfNotEmpty(meta.ChannelUUID),
+			ModelName:   userVisibleModelName(meta, meta.ActualModelName),
 			TokenName:   tokenName,
+			TokenUUID:   model.StringPtrIfNotEmpty(meta.TokenUUID),
 			Quota:       int(usedQuota),
 			Content:     logContent,
 			RequestId:   requestId,
@@ -190,10 +251,10 @@ func RelayVideoHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			ElapsedTime: helper.CalcElapsedTime(meta.StartTime),
 		}
 
-		bgctx, cancel := context.WithTimeout(gmw.BackgroundCtx(c), time.Minute)
+		bgctx, cancel := context.WithTimeout(detachForBilling(c), time.Minute)
 		defer cancel()
 		graceful.GoCritical(bgctx, "videoPostConsume", func(cctx context.Context) {
-			billing.PostConsumeQuotaWithLog(cctx, tokenId, quotaDelta, usedQuota, entry)
+			billing.PostConsumeQuotaWithLog(cctx, tokenId, quotaDelta, usedQuota, entry, provLogID)
 		})
 
 		if err := model.UpdateUserRequestCostQuotaByRequestID(userId, requestId, usedQuota); err != nil {
@@ -207,28 +268,27 @@ func RelayVideoHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	}
 
 	bodyBytes := rawBody
-	contentType := strings.ToLower(c.GetHeader("Content-Type"))
-	if meta.OriginModelName != meta.ActualModelName && strings.HasPrefix(contentType, "application/json") {
-		var payload map[string]any
+	// Map the forwarded body exactly when the typed request was decoded from it as JSON.
+	jsonBody := common.IsJSONRequestBody(c, rawBody)
+	if meta.OriginModelName != meta.ActualModelName && jsonBody {
+		var payload map[string]json.RawMessage
 		if err := json.Unmarshal(rawBody, &payload); err != nil {
 			return openai.ErrorWrapper(errors.Wrap(err, "unmarshal video request for model mapping"), "invalid_video_request", http.StatusBadRequest)
 		}
-		payload["model"] = meta.ActualModelName
+		encodedModel, err := json.Marshal(meta.ActualModelName)
+		if err != nil {
+			return openai.ErrorWrapper(errors.Wrap(err, "encode mapped video model"), "invalid_video_request", http.StatusBadRequest)
+		}
+		payload["model"] = encodedModel
 		bodyBytes, err = json.Marshal(payload)
 		if err != nil {
 			return openai.ErrorWrapper(errors.Wrap(err, "marshal video request after mapping"), "invalid_video_request", http.StatusInternalServerError)
 		}
 		c.Set(ctxkey.KeyRequestBody, bodyBytes)
 		rawBody = bodyBytes
-	} else if meta.OriginModelName != meta.ActualModelName && !strings.HasPrefix(contentType, "application/json") {
-		lg.Warn("model mapping for non-JSON video request not applied", zap.String("content_type", contentType))
+	} else if meta.OriginModelName != meta.ActualModelName {
+		lg.Warn("model mapping for non-JSON video request not applied", zap.String("content_type", c.GetHeader("Content-Type")))
 	}
-
-	ad := relay.GetAdaptor(meta.APIType)
-	if ad == nil {
-		return openai.ErrorWrapper(errors.Errorf("invalid api type: %d", meta.APIType), "invalid_api_type", http.StatusBadRequest)
-	}
-	ad.Init(meta)
 
 	requestBody := bytes.NewBuffer(bodyBytes)
 	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -240,12 +300,37 @@ func RelayVideoHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	usage, respErr := ad.DoResponse(c, resp, meta)
 	_ = usage // video responses currently do not return usage metrics
+	if c.GetBool(adaptor.AsyncVideoAcceptedKey) {
+		// Accepted jobs remain billable even if writing the response to a
+		// disconnected client fails. The provider has accepted the paid work.
+		succeed = true
+		markBillingReconciled(c)
+	}
 	if respErr != nil {
 		return respErr
 	}
 
 	succeed = true
+	markBillingReconciled(c)
 	return nil
+}
+
+// videoRollbackGateForTest, when non-nil, blocks the rollback goroutine spawned by
+// goVideoRollbackPreConsumed until the channel is closed. videoRollbackObservedCtxErrForTest,
+// when non-nil, records the context error observed by the rollback goroutine before it
+// performs the refund DB write. Both are test seams to verify the rollback goroutine runs
+// on a non-cancelled context after the request context is cancelled; they are always nil in
+// production builds.
+var videoRollbackGateForTest chan struct{}
+var videoRollbackObservedCtxErrForTest func(error)
+
+// goVideoRollbackPreConsumed refunds the pre-consumed quota of a failed video request.
+// It delegates to the shared goRollbackPreConsumed, which runs on a detached, c-free
+// context (see that function for why). The test seams are snapshotted here on the
+// request goroutine and passed by value.
+func goVideoRollbackPreConsumed(c *gin.Context, tokenId int, quotaToReturn int64) {
+	goRollbackPreConsumed(c, "videoRollbackPreConsumed", tokenId, quotaToReturn,
+		videoRollbackGateForTest, videoRollbackObservedCtxErrForTest)
 }
 
 func convertVideoLocalToAdaptor(local *model.VideoPricingLocal) *adaptor.VideoPricingConfig {
@@ -254,6 +339,7 @@ func convertVideoLocalToAdaptor(local *model.VideoPricingLocal) *adaptor.VideoPr
 	}
 	cfg := &adaptor.VideoPricingConfig{
 		PerSecondUsd:   local.PerSecondUsd,
+		InputImageUsd:  local.InputImageUsd,
 		BaseResolution: local.BaseResolution,
 	}
 	if len(local.ResolutionMultipliers) > 0 {

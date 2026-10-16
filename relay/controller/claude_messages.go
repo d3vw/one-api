@@ -7,35 +7,85 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/graceful"
-	"github.com/songquanpeng/one-api/common/metrics"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay"
-	"github.com/songquanpeng/one-api/relay/adaptor/anthropic"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/pricing"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/tracing"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay"
+	"github.com/Laisky/one-api/relay/adaptor/anthropic"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	metalib "github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/pricing"
 )
 
 // ClaudeMessagesRequest is an alias for the model.ClaudeRequest to follow DRY principle
 type ClaudeMessagesRequest = relaymodel.ClaudeRequest
 
-// RelayClaudeMessagesHelper handles Claude Messages API requests with direct pass-through
+type claudeUpstreamErrorEnvelope struct {
+	Type  string `json:"type"`
+	Error struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// shouldRetryClaudeInvalidThinkingSignature reports whether the upstream failure matches Anthropic's invalid replayed thinking signature error.
+// shouldRetryClaudeInvalidThinkingSignature returns true only for the specific invalid-request signature failure we can safely recover from.
+func shouldRetryClaudeInvalidThinkingSignature(statusCode int, responseBody []byte) bool {
+	if statusCode != http.StatusBadRequest || len(responseBody) == 0 {
+		return false
+	}
+
+	var envelope claudeUpstreamErrorEnvelope
+	if err := json.Unmarshal(responseBody, &envelope); err == nil {
+		if strings.EqualFold(strings.TrimSpace(envelope.Error.Type), "invalid_request_error") &&
+			(strings.Contains(envelope.Error.Message, "Invalid `signature` in `thinking` block") ||
+				strings.Contains(envelope.Error.Message, ".thinking.signature: Field required") ||
+				isClaudePreservedThinkingBindingError(envelope.Error.Message)) {
+			return true
+		}
+	}
+
+	return bytes.Contains(responseBody, []byte("Invalid `signature` in `thinking` block")) ||
+		bytes.Contains(responseBody, []byte(".thinking.signature: Field required")) ||
+		isClaudePreservedThinkingBindingError(string(responseBody))
+}
+
+// readAndRestoreResponseBody reads an HTTP response body and restores it for subsequent consumers.
+// readAndRestoreResponseBody returns the full body bytes or an error if the response body cannot be read.
+func readAndRestoreResponseBody(resp *http.Response) ([]byte, error) {
+	if resp == nil || resp.Body == nil {
+		return nil, nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, errors.Wrap(err, "read upstream response body")
+	}
+	if err := resp.Body.Close(); err != nil {
+		return nil, errors.Wrap(err, "close upstream response body")
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return body, nil
+}
+
+// RelayClaudeMessagesHelper validates, routes, and bills a Claude Messages
+// request through either native pass-through or an adaptor conversion. Response
+// errors with usage are returned after final settlement is scheduled.
 func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	lg := gmw.GetLogger(c)
+	// Passthrough is current-attempt authority. A retry reuses this gin context,
+	// so only the selected adaptor may establish native capability again.
+	if c.GetBool(ctxkey.ClaudeDirectPassthrough) {
+		lg.Debug("reset native Claude passthrough capability for current attempt")
+	}
+	c.Set(ctxkey.ClaudeDirectPassthrough, false)
 	ctx := gmw.Ctx(c)
 	meta := metalib.GetByContext(c)
 	if err := logClientRequestPayload(c, "claude_messages"); err != nil {
@@ -49,76 +99,186 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	}
 	meta.IsStream = claudeRequest.Stream != nil && *claudeRequest.Stream
 
-	if reqBody, ok := c.Get(ctxkey.KeyRequestBody); ok {
-		lg.Debug("get claude messages request", zap.ByteString("body", reqBody.([]byte)))
-	}
-
 	// map model name
 	meta.OriginModelName = claudeRequest.Model
 	claudeRequest.Model = meta.ActualModelName
 	meta.ActualModelName = claudeRequest.Model
 	metalib.Set2Context(c, meta)
 
+	claudeRequest.CompatibilityModel = anthropic.CompatibilityModel(c, claudeRequest.Model)
+	if anthropic.IsClaudeSonnet55(claudeRequest.CompatibilityModel) {
+		raw, bodyErr := common.GetRequestBody(c)
+		if bodyErr != nil {
+			return openai.ErrorWrapper(bodyErr, "invalid_claude_messages_request", http.StatusBadRequest)
+		}
+		var fields map[string]json.RawMessage
+		if bodyErr := json.Unmarshal(raw, &fields); bodyErr != nil {
+			return openai.ErrorWrapper(bodyErr, "invalid_claude_messages_request", http.StatusBadRequest)
+		}
+		if bodyErr := anthropic.NormalizeSonnet55Controls(claudeRequest.CompatibilityModel, fields); bodyErr != nil {
+			return openai.ErrorWrapper(bodyErr, "invalid_claude_messages_request", http.StatusBadRequest)
+		}
+	}
 	sanitizeClaudeMessagesRequest(claudeRequest)
+
+	// Fold any mid-array role:"system" messages (Claude Code v2.1.154+ /
+	// Anthropic mid-conversation system messages, issue #350) into an adjacent
+	// turn for rebuilt upstream payloads, while preserving the cacheable top-level
+	// system prefix. Direct HTTP passthrough adaptors still forward the raw body
+	// verbatim; SDK/rebuilding paths use this normalized struct.
+	mergeMidArraySystemMessages(claudeRequest)
+
+	// Apply the shared built-in tool policy before any reservation or dispatch.
+	if admissionErr := admitClaudeMessagesTools(c, meta); admissionErr != nil {
+		return admissionErr
+	}
 
 	// get channel model ratio
 	channelModelRatio, channelCompletionRatio := getChannelRatios(c)
+	channelModelConfigs := getChannelModelConfigs(c)
 
 	// get model ratio using three-layer pricing system
-	pricingAdaptor := relay.GetAdaptor(meta.ChannelType)
-	modelRatio := pricing.GetModelRatioWithThreeLayers(claudeRequest.Model, channelModelRatio, pricingAdaptor)
+	pricingAdaptor := resolvePricingAdaptor(meta)
+	modelRatio := pricing.ResolveModelRatioAt(claudeRequest.Model, channelModelConfigs, channelModelRatio, pricingAdaptor, meta.StartTime)
+	completionRatio := pricing.ResolveCompletionRatioAt(claudeRequest.Model, channelModelConfigs, channelCompletionRatio, pricingAdaptor, meta.StartTime)
 	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
 
 	ratio := modelRatio * groupRatio
 
-	// pre-consume quota based on estimated input tokens
-	promptTokens := getClaudeMessagesPromptTokens(gmw.Ctx(c), claudeRequest)
+	// Prepare conversion once before admission so the quote follows the representation sent to the provider.
+	adaptorInstance := relay.GetAdaptor(meta.APIType)
+	if adaptorInstance == nil {
+		return openai.ErrorWrapper(errors.New("invalid api type"), "invalid_api_type", http.StatusBadRequest)
+	}
+	adaptorInstance.Init(meta)
+	convertedRequest, err := adaptorInstance.ConvertClaudeRequest(c, claudeRequest)
+	if err != nil {
+		return wrapConvertRequestError(err)
+	}
+	convertedRequest = sanitizeConvertedChatFields(convertedRequest)
+	// Conversion may introduce built-ins; re-check them with the shared validator
+	// before any reservation or dispatch.
+	if policyErr := admitConvertedClaudeBuiltins(c, meta, convertedRequest, adaptorInstance); policyErr != nil {
+		return policyErr
+	}
+	promptTokens, quoteErr := preparedClaudePromptTokens(ctx, claudeRequest, convertedRequest)
+	if quoteErr != nil {
+		return openai.ErrorWrapper(quoteErr, "invalid_claude_prompt_quote", http.StatusBadRequest)
+	}
 	meta.PromptTokens = promptTokens
-	preConsumedQuota, bizErr := preConsumeClaudeMessagesQuota(c, claudeRequest, promptTokens, ratio, meta)
+	c.Set(ctxkey.ConvertedRequest, convertedRequest)
+	preConsumedQuota, bizErr := preConsumeClaudeMessagesQuota(c, claudeRequest, promptTokens, ratio, completionRatio, meta)
 	if bizErr != nil {
 		lg.Warn("preConsumeClaudeMessagesQuota failed",
 			zap.Int("status_code", bizErr.StatusCode),
 			zap.Error(bizErr.RawError))
 		return bizErr
 	}
+	markPreConsumed(c, preConsumedQuota)
+	defer billingAuditSafetyNet(c)
 
-	adaptorInstance := relay.GetAdaptor(meta.APIType)
-	if adaptorInstance == nil {
-		return openai.ErrorWrapper(errors.New("invalid api type"), "invalid_api_type", http.StatusBadRequest)
-	}
-	adaptorInstance.Init(meta)
+	provisionalLogId := recordProvisionalLog(c, meta, claudeRequest.Model, preConsumedQuota)
+	c.Set(ctxkey.ProvisionalLogId, provisionalLogId)
 
-	// convert request using adaptor's ConvertClaudeRequest method
-	convertedRequest, err := adaptorInstance.ConvertClaudeRequest(c, claudeRequest)
-	if err != nil {
-		// Check if this is a validation error and preserve the correct HTTP status code
-		//
-		// This is for AWS, which must be different from other providers that are
-		// based on proprietary systems such as OpenAI, etc.
-		switch {
-		case strings.Contains(err.Error(), "does not support the v1/messages endpoint"):
-			return openai.ErrorWrapper(err, "invalid_request_error", http.StatusBadRequest)
-		default:
-			return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
+	// Declare response variables early so goto postConsume does not skip over them.
+	var (
+		usage                 *relaymodel.Usage
+		respErr               *relaymodel.ErrorWithStatusCode
+		mcpIncrementalCharged int64
+		resp                  *http.Response
+		origResp              *http.Response
+		upstreamCapture       *loggingReadCloser
+		requestBody           io.Reader
+		passthroughBody       []byte
+	)
+
+	// Tool Search + MCP integration: when the request contains a tool_search_tool and
+	// there are MCP tools in the catalog, inject them as deferred tools and run a
+	// Claude-native MCP execution loop that handles tool discovery and execution.
+	if hasToolSearchInClaudeRequest(claudeRequest) && !meta.IsStream {
+		toolSearchRegistry, tsErr := injectDeferredMCPToolsForToolSearch(c, claudeRequest)
+		if tsErr != nil {
+			return openai.ErrorWrapper(tsErr, "tool_search_mcp_inject_failed", http.StatusInternalServerError)
+		}
+		if toolSearchRegistry != nil {
+			lg.Debug("tool search with MCP tools detected, using Claude-native MCP loop")
+
+			// Convert request to set pass-through flags (for headers etc.)
+			if _, cerr := adaptorInstance.ConvertClaudeRequest(c, claudeRequest); cerr != nil {
+				return wrapConvertRequestError(cerr)
+			}
+
+			// Disable streaming for the MCP loop
+			noStream := false
+			claudeRequest.Stream = &noStream
+
+			response, mcpUsage, mcpSummary, incrementalCharged, execErr := executeClaudeToolSearchMCPLoop(
+				c, meta, claudeRequest, toolSearchRegistry, adaptorInstance, preConsumedQuota,
+			)
+			if execErr != nil {
+				_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "tool_search_mcp_loop_failed")
+				return execErr
+			}
+			if mcpSummary != nil && mcpSummary.summary != nil {
+				var existing *model.ToolUsageSummary
+				if raw, ok := c.Get(ctxkey.ToolInvocationSummary); ok {
+					if summary, ok := raw.(*model.ToolUsageSummary); ok {
+						existing = summary
+					}
+				}
+				merged := mergeToolUsageSummaries(existing, mcpSummary.summary)
+				c.Set(ctxkey.ToolInvocationSummary, merged)
+			}
+			if response != nil {
+				if errResp := writeClaudeResponse(c, response); errResp != nil {
+					_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "write_tool_search_response_failed")
+					return openai.ErrorWrapper(errResp, "write_tool_search_response_failed", http.StatusInternalServerError)
+				}
+			}
+			usage = mcpUsage
+			mcpIncrementalCharged = incrementalCharged
+			goto postConsume
 		}
 	}
+
+	// Ordinary dispatch reuses the conversion that admission quoted. The MCP branch
+	// above explicitly reconverts after it injects deferred tools and uses its own execution loop.
 
 	// Determine request body:
 	// - If adaptor marks direct pass-through, forward the Claude Messages payload
 	//   but ensure the mapped model name is applied to the raw JSON
 	// - Otherwise, marshal the converted request
-	var requestBody io.Reader
+	// requestBody declared above
 	if passthrough, ok := c.Get(ctxkey.ClaudeDirectPassthrough); ok && passthrough.(bool) {
 		rawBody, gerr := common.GetRequestBody(c)
 		if gerr != nil {
 			return openai.ErrorWrapper(gerr, "get_original_body_failed", http.StatusInternalServerError)
 		}
-		rewritten, rerr := rewriteClaudeRequestBody(rawBody, claudeRequest)
-		if rerr != nil {
-			return openai.ErrorWrapper(rerr, "rewrite_claude_body_failed", http.StatusInternalServerError)
+		sanitizedBody, unsignedThinkingStats, serr := rewriteAndSanitizeClaudeRequestBody(rawBody, claudeRequest)
+		if serr != nil {
+			return openai.ErrorWrapper(serr, "rewrite_sanitize_claude_body_failed", http.StatusInternalServerError)
 		}
-		requestBody = bytes.NewReader(rewritten)
+		passthroughBody = sanitizedBody
+		requestBody = bytes.NewReader(sanitizedBody)
+
+		// Log signature-bearing thinking blocks count for diagnostics
+		sigCount := countThinkingSignatures(rawBody)
+		if sigCount > 0 || unsignedThinkingStats.RemovedThinkingBlocks > 0 {
+			fields := []zap.Field{
+				zap.Int("signature_count", sigCount),
+				zap.Int("removed_unsigned_thinking_blocks", unsignedThinkingStats.RemovedThinkingBlocks),
+				zap.Int("removed_empty_assistant_messages", unsignedThinkingStats.RemovedAssistantMessages),
+				zap.Int("raw_body_len", len(rawBody)),
+				zap.Int("sanitized_body_len", len(sanitizedBody)),
+				zap.Bool("body_bytes_preserved", bytes.Contains(sanitizedBody, []byte(`"signature"`))),
+			}
+			if len(unsignedThinkingStats.Locations) > 0 {
+				fields = append(fields, zap.Strings("removed_unsigned_thinking_locations", unsignedThinkingStats.Locations))
+			}
+			lg.Debug("analyzed Claude passthrough thinking blocks", fields...)
+		}
 	} else {
+		c.Set(ctxkey.ConvertedRequest, convertedRequest)
 		requestBytes, merr := json.Marshal(convertedRequest)
 		if merr != nil {
 			return openai.ErrorWrapper(merr, "marshal_request_failed", http.StatusInternalServerError)
@@ -126,13 +286,6 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		requestBody = bytes.NewReader(requestBytes)
 	}
 
-	// for debug
-	requestBodyBytes, _ := io.ReadAll(requestBody)
-	// Attempt to log outgoing model for diagnostics without printing the entire payload
-	var outgoing struct {
-		Model string `json:"model"`
-	}
-	_ = json.Unmarshal(requestBodyBytes, &outgoing)
 	lg.Debug("prepared Claude upstream request",
 		zap.Bool("passthrough", func() bool {
 			if v, ok := c.Get(ctxkey.ClaudeDirectPassthrough); ok {
@@ -143,28 +296,36 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		}()),
 		zap.String("origin_model", meta.OriginModelName),
 		zap.String("mapped_model", meta.ActualModelName),
-		zap.String("outgoing_model", outgoing.Model),
+		zap.String("outgoing_model", meta.ActualModelName),
 	)
-	requestBody = bytes.NewReader(requestBodyBytes)
+
+	// ST-022: when this Claude request is served by a Responses upstream and an exact
+	// transcript checkpoint exists, continue from the bound upstream handle and send
+	// only the delta. Fails open to the full body on any miss (pure optimization);
+	// no-op on the passthrough branch (no converted *ResponseAPIRequest present).
+	if newBody, matched := matchClaudeCheckpoint(c, meta, claudeRequest); matched {
+		requestBody = bytes.NewReader(newBody)
+	}
 
 	// do request
-	resp, err := adaptorInstance.DoRequest(c, meta, requestBody)
+	resp, err = adaptorInstance.DoRequest(c, meta, requestBody)
 	if err != nil {
 		// ErrorWrapper will log the error, so we don't need to log it here
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
-	origResp := resp
-	upstreamCapture := wrapUpstreamResponse(resp)
+	origResp = resp
+	upstreamCapture = wrapUpstreamResponse(resp)
 	// Immediately record a provisional request cost using estimated base quota
 	// even if the trusted path skipped physical pre-consume.
 	{
 		quotaId := c.GetInt(ctxkey.Id)
 		requestId := c.GetString(ctxkey.RequestId)
-		estimatedTokens := int64(promptTokens)
+		promptQuota := float64(promptTokens) * ratio
+		completionQuota := 0.0
 		if claudeRequest.MaxTokens > 0 {
-			estimatedTokens += int64(claudeRequest.MaxTokens)
+			completionQuota = float64(claudeRequest.MaxTokens) * ratio * completionRatio
 		}
-		estimated := int64(float64(estimatedTokens) * ratio)
+		estimated := int64(promptQuota + completionQuota)
 		if estimated <= 0 {
 			estimated = preConsumedQuota
 		}
@@ -177,9 +338,66 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	// Check for HTTP errors when an HTTP response is returned by the adaptor
 	if resp != nil && resp.StatusCode != http.StatusOK {
-		graceful.GoCritical(ctx, "returnPreConsumedQuota", func(cctx context.Context) {
-			billing.ReturnPreConsumedQuota(cctx, preConsumedQuota, c.GetInt(ctxkey.TokenId))
-		})
+		if passthrough, ok := c.Get(ctxkey.ClaudeDirectPassthrough); ok && passthrough.(bool) && len(passthroughBody) > 0 {
+			responseBody, bodyErr := readAndRestoreResponseBody(resp)
+			if bodyErr != nil {
+				lg.Debug("failed to inspect Claude passthrough error response for signature retry",
+					zap.Error(bodyErr),
+					zap.Int("status_code", resp.StatusCode),
+				)
+			} else if shouldRetryClaudeThinkingReplay(resp.StatusCode, responseBody, claudeRequest) {
+				logUpstreamResponseFromBytes(lg, resp, responseBody, "claude_messages_signature_rejected")
+
+				retryBody, retryStats, retryBodyErr := stripClaudeThinkingFromAssistantHistory(passthroughBody)
+				if retryBodyErr != nil {
+					lg.Debug("failed to build Claude signature retry payload",
+						zap.Error(retryBodyErr),
+						zap.Int("status_code", resp.StatusCode),
+					)
+				} else if retryStats.RemovedThinkingBlocks > 0 {
+					lg.Debug("retrying Claude passthrough after invalid thinking signature",
+						zap.Int("status_code", resp.StatusCode),
+						zap.Int("removed_thinking_blocks", retryStats.RemovedThinkingBlocks),
+						zap.Int("removed_assistant_messages", retryStats.RemovedAssistantMessages),
+					)
+
+					resp, err = adaptorInstance.DoRequest(c, meta, bytes.NewReader(retryBody))
+					if err != nil {
+						return openai.ErrorWrapper(err, "retry_claude_request_failed", http.StatusInternalServerError)
+					}
+					origResp = resp
+					upstreamCapture = wrapUpstreamResponse(resp)
+
+					if resp != nil && resp.StatusCode != http.StatusOK {
+						retryResponseBody, retryReadErr := readAndRestoreResponseBody(resp)
+						if retryReadErr != nil {
+							lg.Debug("failed to inspect Claude signature retry response",
+								zap.Error(retryReadErr),
+								zap.Int("status_code", resp.StatusCode),
+							)
+						} else {
+							logUpstreamResponseFromBytes(lg, resp, retryResponseBody, "claude_messages_signature_retry_failed")
+							lg.Debug("Claude passthrough signature retry still failed",
+								zap.Int("status_code", resp.StatusCode),
+								zap.Int("removed_thinking_blocks", retryStats.RemovedThinkingBlocks),
+								zap.Int("removed_assistant_messages", retryStats.RemovedAssistantMessages),
+							)
+						}
+					} else {
+						lg.Debug("Claude passthrough signature retry succeeded",
+							zap.Int("removed_thinking_blocks", retryStats.RemovedThinkingBlocks),
+							zap.Int("removed_assistant_messages", retryStats.RemovedAssistantMessages),
+						)
+					}
+				}
+			}
+		}
+
+		if resp != nil && resp.StatusCode == http.StatusOK {
+			goto handleResponse
+		}
+
+		scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "upstream_http_error")
 		// Reconcile provisional record to 0 since upstream returned error
 		quotaId := c.GetInt(ctxkey.Id)
 		requestId := c.GetString(ctxkey.RequestId)
@@ -193,14 +411,13 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	c.Set(ctxkey.ClaudeMessagesNative, true)
 
 	// do response - for direct passthrough, forward upstream JSON verbatim; otherwise let adaptor convert
-	var usage *relaymodel.Usage
-	var respErr *relaymodel.ErrorWithStatusCode
-	var mcpIncrementalCharged int64
+
+handleResponse:
 
 	// MCP tool loop handling for Claude Messages requests.
 	if mcpRegistry, mcpToolNames, mcpReq, mcpErr := detectClaudeMCPTools(c, meta, claudeRequest, adaptorInstance); mcpRegistry != nil || mcpErr != nil {
 		if mcpErr != nil {
-			billing.ReturnPreConsumedQuota(ctx, preConsumedQuota, c.GetInt(ctxkey.TokenId))
+			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "mcp_tool_registry_failed")
 			return openai.ErrorWrapper(mcpErr, "mcp_tool_registry_failed", http.StatusBadRequest)
 		}
 		mcpReq.ToolChoice = normalizeChatToolChoiceForMCP(mcpReq.ToolChoice, mcpToolNames)
@@ -210,7 +427,7 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		}
 		response, mcpUsage, mcpSummary, incrementalCharged, execErr := executeChatMCPToolLoop(c, meta, mcpReq, mcpRegistry, preConsumedQuota)
 		if execErr != nil {
-			billing.ReturnPreConsumedQuota(ctx, preConsumedQuota, c.GetInt(ctxkey.TokenId))
+			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "mcp_tool_loop_failed")
 			return execErr
 		}
 		if mcpSummary != nil && mcpSummary.summary != nil {
@@ -224,7 +441,7 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			c.Set(ctxkey.ToolInvocationSummary, merged)
 		}
 		if errResp := renderClaudeMessagesFromChatResponse(c, response); errResp != nil {
-			billing.ReturnPreConsumedQuota(ctx, preConsumedQuota, c.GetInt(ctxkey.TokenId))
+			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "render_claude_response_failed")
 			return errResp
 		}
 		usage = mcpUsage
@@ -247,52 +464,7 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		// and extract usage for billing from the Claude response
 		// For AWS Bedrock, resp might be nil since it uses SDK calls
 		if resp != nil {
-			body, rerr := io.ReadAll(resp.Body)
-			if rerr != nil {
-				respErr = openai.ErrorWrapper(rerr, "read_upstream_response_failed", http.StatusInternalServerError)
-			} else {
-				// Close upstream body
-				_ = resp.Body.Close()
-
-				// Forward headers
-				for k, v := range resp.Header {
-					if len(v) > 0 {
-						c.Header(k, v[0])
-					}
-				}
-				c.Status(resp.StatusCode)
-				c.Data(resp.StatusCode, resp.Header.Get("Content-Type"), body)
-
-				// Parse usage from Claude native response for billing
-				var claudeResp anthropic.Response
-				if perr := json.Unmarshal(body, &claudeResp); perr == nil {
-					usage = &relaymodel.Usage{
-						PromptTokens:     claudeResp.Usage.InputTokens,
-						CompletionTokens: claudeResp.Usage.OutputTokens,
-						TotalTokens:      claudeResp.Usage.InputTokens + claudeResp.Usage.OutputTokens,
-						ServiceTier:      claudeResp.Usage.ServiceTier,
-					}
-					// Map cached prompt token details
-					if claudeResp.Usage.CacheReadInputTokens > 0 {
-						usage.PromptTokensDetails = &relaymodel.UsagePromptTokensDetails{CachedTokens: claudeResp.Usage.CacheReadInputTokens}
-					}
-					if claudeResp.Usage.CacheCreation != nil {
-						usage.CacheWrite5mTokens = claudeResp.Usage.CacheCreation.Ephemeral5mInputTokens
-						usage.CacheWrite1hTokens = claudeResp.Usage.CacheCreation.Ephemeral1hInputTokens
-					} else if claudeResp.Usage.CacheCreationInputTokens > 0 {
-						// Legacy field: treat as 5m cache write
-						usage.CacheWrite5mTokens = claudeResp.Usage.CacheCreationInputTokens
-					}
-				} else {
-					// Fallback usage on parse error
-					promptTokens := getClaudeMessagesPromptTokens(ctx, claudeRequest)
-					usage = &relaymodel.Usage{
-						PromptTokens:     promptTokens,
-						CompletionTokens: 0,
-						TotalTokens:      promptTokens,
-					}
-				}
-			}
+			respErr, usage = anthropic.ClaudeNativeHandler(c, resp, promptTokens, meta.ActualModelName)
 		} else {
 			// For AWS Bedrock non-streaming, delegate to adapter's DoResponse
 			c.Set(ctxkey.SkipAdaptorResponseBodyLog, true)
@@ -307,6 +479,12 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		logUpstreamResponseFromCapture(lg, origResp, upstreamCapture, "claude_messages")
 	} else {
 		logUpstreamResponseFromBytes(lg, origResp, nil, "claude_messages")
+	}
+
+	if respErr == nil {
+		// ST-022: record a stateless-client continuation checkpoint when this Claude
+		// request was served by a Responses upstream. No-op otherwise; never fatal.
+		recordClaudeCheckpoint(c, meta, claudeRequest)
 	}
 
 	// If the adapter didn't handle the conversion (e.g., for native Anthropic),
@@ -340,78 +518,58 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 							PromptTokens:     claudeResp.Usage.InputTokens,
 							CompletionTokens: claudeResp.Usage.OutputTokens,
 							TotalTokens:      claudeResp.Usage.InputTokens + claudeResp.Usage.OutputTokens,
+							CacheWrite5mTokens: func() int {
+								if claudeResp.Usage.CacheCreation != nil {
+									return claudeResp.Usage.CacheCreation.Ephemeral5mInputTokens
+								}
+								return claudeResp.Usage.CacheCreationInputTokens
+							}(),
+							CacheWrite1hTokens: func() int {
+								if claudeResp.Usage.CacheCreation != nil {
+									return claudeResp.Usage.CacheCreation.Ephemeral1hInputTokens
+								}
+								return 0
+							}(),
 						}
+						if claudeResp.Usage.CacheReadInputTokens > 0 {
+							usage.PromptTokensDetails = &relaymodel.UsagePromptTokensDetails{CachedTokens: claudeResp.Usage.CacheReadInputTokens}
+						}
+						lg.Debug("using converted Claude usage for billing",
+							zap.Int("input_tokens", usage.PromptTokens),
+							zap.Int("output_tokens", usage.CompletionTokens),
+							zap.Int("cache_read_input_tokens", claudeResp.Usage.CacheReadInputTokens),
+							zap.Int("cache_write_5m_tokens", usage.CacheWrite5mTokens),
+							zap.Int("cache_write_1h_tokens", usage.CacheWrite1hTokens),
+						)
 					} else {
-						// No usage provided: compute completion tokens from content text
+						// No receipt provided: preserve the prepared admission quote and
+						// mark inferred completion usage so settlement cannot refund uncertain work.
 						accumulated := ""
 						for _, part := range claudeResp.Content {
 							if part.Type == "text" && part.Text != "" {
 								accumulated += part.Text
 							}
 						}
-						promptTokens := getClaudeMessagesPromptTokens(ctx, claudeRequest)
 						completion := openai.CountTokenText(accumulated, meta.ActualModelName)
 						usage = &relaymodel.Usage{
-							PromptTokens:     promptTokens,
-							CompletionTokens: completion,
-							TotalTokens:      promptTokens + completion,
+							PromptTokens:          promptTokens,
+							CompletionTokens:      completion,
+							TotalTokens:           promptTokens + completion,
+							BillingEstimateReason: "converted_claude_usage_missing_counters",
 						}
 					}
 				} else {
 					// 2) If not Claude JSON, it may be SSE (OpenAI-compatible). Detect and compute from stream text.
 					ct := resp.Header.Get("Content-Type")
 					if strings.Contains(strings.ToLower(ct), "text/event-stream") || bytes.HasPrefix(body, []byte("data:")) || bytes.Contains(body, []byte("\ndata:")) {
-						accumulated := ""
-						for line := range bytes.SplitSeq(body, []byte("\n")) {
-							line = bytes.TrimSpace(line)
-							if !bytes.HasPrefix(line, []byte("data:")) {
-								continue
-							}
-							payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-							if bytes.Equal(payload, []byte("[DONE]")) {
-								continue
-							}
-							// Minimal parse of OpenAI chat stream chunk
-							var chunk struct {
-								Choices []struct {
-									Delta struct {
-										Content any `json:"content"`
-									} `json:"delta"`
-								} `json:"choices"`
-							}
-							if err := json.Unmarshal(payload, &chunk); err == nil {
-								for _, ch := range chunk.Choices {
-									switch v := ch.Delta.Content.(type) {
-									case string:
-										accumulated += v
-									case []any:
-										for _, p := range v {
-											if m, ok := p.(map[string]any); ok {
-												if t, _ := m["type"].(string); t == "text" {
-													if s, ok := m["text"].(string); ok {
-														accumulated += s
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-						promptTokens := getClaudeMessagesPromptTokens(ctx, claudeRequest)
-						completion := openai.CountTokenText(accumulated, meta.ActualModelName)
-						usage = &relaymodel.Usage{
-							PromptTokens:     promptTokens,
-							CompletionTokens: completion,
-							TotalTokens:      promptTokens + completion,
-						}
+						usage = extractConvertedClaudeSSEUsage(body, promptTokens, meta.ActualModelName)
 					} else {
 						// 3) Fallback: estimate prompt only
-						promptTokens := getClaudeMessagesPromptTokens(ctx, claudeRequest)
 						usage = &relaymodel.Usage{
-							PromptTokens:     promptTokens,
-							CompletionTokens: 0,
-							TotalTokens:      promptTokens,
+							PromptTokens:          promptTokens,
+							CompletionTokens:      0,
+							TotalTokens:           promptTokens,
+							BillingEstimateReason: "converted_claude_usage_unknown_payload",
 						}
 					}
 				}
@@ -421,8 +579,7 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			if meta.IsStream {
 				respErr, usage = anthropic.ClaudeNativeStreamHandler(c, resp)
 			} else {
-				// For non-streaming, we need the prompt tokens count for usage calculation
-				promptTokens := getClaudeMessagesPromptTokens(ctx, claudeRequest)
+				// Native fallback also reuses the prepared admission quote for usage estimates.
 				respErr, usage = anthropic.ClaudeNativeHandler(c, resp, promptTokens, meta.ActualModelName)
 			}
 		}
@@ -435,15 +592,17 @@ func RelayClaudeMessagesHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		// If usage is available (e.g., client disconnected after upstream response),
 		// proceed with billing; otherwise, refund pre-consumed quota and return error.
 		if usage == nil {
-			graceful.GoCritical(ctx, "returnPreConsumedQuota", func(cctx context.Context) {
-				billing.ReturnPreConsumedQuota(cctx, preConsumedQuota, c.GetInt(ctxkey.TokenId))
-			})
+			if refundClaudeAdmission(c, respErr, preConsumedQuota, c.GetInt(ctxkey.TokenId)) {
+				return respErr
+			}
+			scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "do_response_failed_without_usage")
 			return respErr
 		}
 		// Fall through to billing with available usage
 	}
 
 postConsume:
+	applyClaudeServerToolCharges(c, &usage, meta, adaptorInstance)
 
 	// post-consume quota
 	quotaId := c.GetInt(ctxkey.Id)
@@ -451,52 +610,27 @@ postConsume:
 
 	// Capture trace ID before launching goroutine
 	traceId := tracing.GetTraceID(c)
-	graceful.GoCritical(gmw.BackgroundCtx(c), "postBilling", func(ctx context.Context) {
-		// Use configurable billing timeout with model-specific adjustments
-		baseBillingTimeout := time.Duration(config.BillingTimeoutSec) * time.Second
-		billingTimeout := baseBillingTimeout
-
-		ctx, cancel := context.WithTimeout(gmw.BackgroundCtx(c), billingTimeout)
-		defer cancel()
-
-		// Monitor for timeout and log critical errors
-		done := make(chan bool, 1)
-		var quota int64
-
-		go func() {
-			quota = postConsumeClaudeMessagesQuotaWithTraceID(ctx, requestId, traceId, usage, meta, claudeRequest, ratio, preConsumedQuota, mcpIncrementalCharged, modelRatio, groupRatio, channelCompletionRatio)
-
-			// Reconcile request cost with final quota (override provisional value)
-			if quota != 0 {
-				if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, quota); err != nil {
-					lg.Error("update user request cost failed", zap.Error(err))
-				}
-			}
-			done <- true
-		}()
-
-		select {
-		case <-done:
-			// Billing completed successfully
-		case <-ctx.Done():
-			if ctx.Err() == context.DeadlineExceeded {
-				estimatedQuota := float64(usage.PromptTokens+usage.CompletionTokens) * ratio
-				elapsedTime := time.Since(meta.StartTime)
-
-				lg.Error("CRITICAL BILLING TIMEOUT",
-					zap.String("model", claudeRequest.Model),
-					zap.String("requestId", requestId),
-					zap.Int("userId", meta.UserId),
-					zap.Int64("estimatedQuota", int64(estimatedQuota)),
-					zap.Duration("elapsedTime", elapsedTime))
-
-				// Record billing timeout in metrics
-				metrics.GlobalRecorder.RecordBillingTimeout(meta.UserId, meta.ChannelId, claudeRequest.Model, estimatedQuota, elapsedTime)
-
-				// TODO: Implement dead letter queue or retry mechanism for failed billing
+	markBillingReconciled(c)
+	runPostBillingWithTimeout(detachForBilling(c), "postBilling", lg, postBillingTimeoutInfo{
+		userID:              meta.UserId,
+		channelID:           meta.ChannelId,
+		model:               claudeRequest.Model,
+		requestID:           requestId,
+		startTime:           meta.StartTime,
+		estimatedQuota:      func() float64 { return float64(usage.PromptTokens+usage.CompletionTokens) * ratio },
+		guardTimeoutLog:     func() bool { return true },
+		logMessage:          "CRITICAL BILLING TIMEOUT",
+		includeElapsedField: true,
+	}, func(ctx context.Context) {
+		quota := postConsumeClaudeMessagesQuotaWithTraceID(ctx, requestId, traceId, usage, meta, claudeRequest, ratio, preConsumedQuota, mcpIncrementalCharged, modelRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio)
+		// Reconcile request cost with final quota (override provisional value)
+		if quota != 0 {
+			if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, quota); err != nil {
+				lg.Error("update user request cost failed", zap.Error(err))
 			}
 		}
 	})
 
-	return nil
+	markResponseSettlement(c, usage, respErr)
+	return respErr
 }

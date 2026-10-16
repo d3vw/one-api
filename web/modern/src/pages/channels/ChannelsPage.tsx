@@ -1,101 +1,40 @@
+import type { TableBatchAction } from '@/components/ui/table-toolbar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
+import { ListTableCard } from '@/components/shared/ListTableCard';
+import { useConfirmDialog } from '@/components/ui/confirm-dialog';
 import { EnhancedDataTable } from '@/components/ui/enhanced-data-table';
 import { ListActionButton } from '@/components/ui/list-action-button';
 import { useNotifications } from '@/components/ui/notifications';
-import { ResponsiveActionGroup } from '@/components/ui/responsive-action-group';
 import { ResponsivePageContainer } from '@/components/ui/responsive-container';
 import { type SearchOption } from '@/components/ui/searchable-dropdown';
-import { TimestampDisplay } from '@/components/ui/timestamp';
 import { STORAGE_KEYS, usePageSize } from '@/hooks/usePersistentState';
+import { useTableSort } from '@/hooks/useTableSort';
+import { useAuthStore } from '@/lib/stores/auth';
+import { useTableSelection } from '@/hooks/useTableSelection';
+import { useSelectedChannelActions } from './useSelectedChannelActions';
 import { useResponsive } from '@/hooks/useResponsive';
+import { DuplicateAction } from '@/components/shared/DuplicateAction';
+import { useDuplicateChannel } from './useDuplicateChannel';
 import { api } from '@/lib/api';
-import { cn, formatTimestamp } from '@/lib/utils';
-import type { ColumnDef } from '@tanstack/react-table';
-import { Ban, CheckCircle, FlaskConical, Plus, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import { cn } from '@/lib/utils';
+import { Ban, CheckCircle, FlaskConical, Plus, RotateCcw, Settings, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { CHANNEL_TYPE_LABELS as CHANNEL_TYPES } from './constants';
 import { resolveChannelColor } from './utils/colorGenerator';
+import { channelRef, channelRefPayload, createChannelColumns, sameChannelRef, type Channel } from './channels-page-columns';
+import { ChannelModelResetButton, useChannelModelReset } from './useChannelModelReset';
 
-interface Channel {
-  id: number;
-  name: string;
-  type: number;
-  status: number;
-  response_time?: number;
-  created_time: number;
-  updated_time?: number;
-  priority?: number;
-  weight?: number;
-  models?: string;
-  group?: string;
-  used_quota?: number;
-  test_time?: number;
-  testing_model?: string | null;
-}
-
-/**
- * Channel options defined at relay/channeltype/define.go
- */
-const CHANNEL_TYPES: Record<number, { name: string; color: string }> = {
-  1: { name: 'OpenAI', color: 'green' },
-  50: { name: 'OpenAI Compatible', color: 'olive' },
-  14: { name: 'Anthropic', color: 'black' },
-  33: { name: 'AWS', color: 'orange' },
-  3: { name: 'Azure', color: 'blue' },
-  11: { name: 'PaLM2', color: 'orange' },
-  24: { name: 'Gemini', color: 'orange' },
-  51: { name: 'Gemini (OpenAI)', color: 'orange' },
-  28: { name: 'Mistral AI', color: 'purple' },
-  41: { name: 'Novita', color: 'purple' },
-  40: { name: 'ByteDance Volcano', color: 'blue' },
-  15: { name: 'Baidu Wenxin', color: 'blue' },
-  47: { name: 'Baidu Wenxin V2', color: 'blue' },
-  17: { name: 'Alibaba Qianwen', color: 'orange' },
-  49: { name: 'Alibaba Bailian', color: 'orange' },
-  18: { name: 'iFlytek Spark', color: 'blue' },
-  48: { name: 'iFlytek Spark V2', color: 'blue' },
-  16: { name: 'Zhipu ChatGLM', color: 'violet' },
-  19: { name: '360 ZhiNao', color: 'blue' },
-  25: { name: 'Moonshot AI', color: 'black' },
-  23: { name: 'Tencent Hunyuan', color: 'teal' },
-  26: { name: 'Baichuan', color: 'orange' },
-  27: { name: 'MiniMax', color: 'red' },
-  29: { name: 'Groq', color: 'orange' },
-  30: { name: 'Ollama', color: 'black' },
-  31: { name: '01.AI', color: 'green' },
-  32: { name: 'StepFun', color: 'blue' },
-  34: { name: 'Coze', color: 'blue' },
-  35: { name: 'Cohere', color: 'blue' },
-  36: { name: 'DeepSeek', color: 'black' },
-  37: { name: 'Cloudflare', color: 'orange' },
-  38: { name: 'DeepL', color: 'black' },
-  39: { name: 'together.ai', color: 'blue' },
-  42: { name: 'VertexAI', color: 'blue' },
-  43: { name: 'Proxy', color: 'blue' },
-  44: { name: 'SiliconFlow', color: 'blue' },
-  45: { name: 'xAI', color: 'blue' },
-  46: { name: 'Replicate', color: 'blue' },
-  8: { name: 'Custom', color: 'pink' },
-  22: { name: 'FastGPT', color: 'blue' },
-  21: { name: 'AI Proxy KB', color: 'purple' },
-  20: { name: 'OpenRouter', color: 'black' },
-};
-
-const formatResponseTime = (time?: number) => {
-  if (!time) return '-';
-  const color = time < 1000 ? 'text-green-600' : time < 3000 ? 'text-yellow-600' : 'text-red-600';
-  return <span className={cn('font-mono text-sm', color)}>{time}ms</span>;
-};
-
+/** ChannelsPage renders searchable channel administration, bulk actions, and pagination. */
 export function ChannelsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { isMobile } = useResponsive();
   const { notify } = useNotifications();
   const { t } = useTranslation();
+  const [confirmAction, ConfirmActionDialog] = useConfirmDialog();
   const [data, setData] = useState<Channel[]>([]);
   const [loading, setLoading] = useState(false);
   const [pageIndex, setPageIndex] = useState(Math.max(0, parseInt(searchParams.get('p') || '1') - 1));
@@ -104,15 +43,28 @@ export function ChannelsPage() {
   const [searchKeyword, setSearchKeyword] = useState('');
   const [searchOptions, setSearchOptions] = useState<SearchOption[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
-  const [sortBy, setSortBy] = useState('id');
-  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
-  const [bulkTesting, setBulkTesting] = useState(false);
+  const { sortBy, sortOrder, setSortBy, setSortOrder } = useTableSort('channels', 'id');
+  const [appliedKeyword, setAppliedKeyword] = useState('');
+  const loadSequence = useRef(0);
+  const latestListRefresh = useRef<(() => Promise<void>) | null>(null);
+  const { user } = useAuthStore();
+  const selection = useTableSelection(JSON.stringify([user?.uuid || user?.username, user?.role, searchKeyword.trim(), appliedKeyword]));
+  const [refreshingBalanceIds, setRefreshingBalanceIds] = useState<Set<string | number>>(new Set());
   const initializedRef = useRef(false);
   const skipFirstSortEffect = useRef(true);
 
+  const getChannelTypeLabel = (type: number) => {
+    return (
+      CHANNEL_TYPES[type]?.name ||
+      t('channels.type_unknown', {
+        type,
+      })
+    );
+  };
+
   const renderChannelTypeBadge = (type: number) => {
     const channelType = CHANNEL_TYPES[type] || {
-      name: t('channels.type_unknown', { type }),
+      name: getChannelTypeLabel(type),
       color: undefined,
     };
     const colorValue = resolveChannelColor(channelType.color, type);
@@ -130,13 +82,13 @@ export function ChannelsPage() {
     }
     if ((priority ?? 0) < 0) {
       return (
-        <Badge variant="secondary" className="bg-yellow-100 text-yellow-800">
+        <Badge variant="secondary" className="bg-warning-muted text-warning-foreground">
           {t('channels.status.paused')}
         </Badge>
       );
     }
     return (
-      <Badge variant="default" className="bg-green-100 text-green-800">
+      <Badge variant="default" className="bg-success-muted text-success-foreground">
         {t('channels.status.active')}
       </Badge>
     );
@@ -149,28 +101,37 @@ export function ChannelsPage() {
     });
   };
 
-  const load = async (p = 0, size = pageSize) => {
+  /** load preserves the applied result set and optionally propagates refresh errors to the duplicate interaction. */
+  const load = async (p = 0, size = pageSize, keyword = appliedKeyword, propagateError = false): Promise<void> => {
+    // Capture requested page/filter/sort before awaiting, including navigation not yet committed by React.
+    latestListRefresh.current = () => load(p, size, keyword, true);
+    const sequence = ++loadSequence.current;
     setLoading(true);
     try {
-      // Unified API call - complete URL with /api prefix
-      let url = `/api/channel/?p=${p}&size=${size}`;
+      let url = keyword ? `/api/channel/search?keyword=${encodeURIComponent(keyword)}` : `/api/channel/?p=${p}&size=${size}`;
       if (sortBy) url += `&sort=${sortBy}&order=${sortOrder}`;
-
+      if (keyword) url += `&size=${size}`;
       const res = await api.get(url);
-      const { success, data: responseData, total: responseTotal } = res.data;
-
-      if (success) {
-        setData(responseData || []);
-        setTotal(responseTotal || 0);
-        setPageIndex(p);
-        setPageSize(size);
-      }
+      if (sequence !== loadSequence.current) return;
+      const { success, data: responseData, total: responseTotal, message } = res.data;
+      if (!success) throw new Error(message || t('table_selection.failed'));
+      const rows: Channel[] = responseData || [];
+      // This search API returns the complete result set. Slice locally instead
+      // of falling back to an unfiltered API when changing pages.
+      setData(keyword ? rows.slice(p * size, (p + 1) * size) : rows);
+      setTotal(keyword ? rows.length : responseTotal || 0);
+      setAppliedKeyword(keyword);
+      setPageIndex(p);
+      setPageSize(size);
     } catch (error) {
-      console.error('Failed to load channels:', error);
+      if (sequence !== loadSequence.current) return;
+      // Keep the visible rows when a successful duplicate cannot refresh the list.
+      if (propagateError) throw error;
+      console.error(`Failed to load channels: ${String(error)}`);
       setData([]);
       setTotal(0);
     } finally {
-      setLoading(false);
+      if (sequence === loadSequence.current) setLoading(false);
     }
   };
 
@@ -192,14 +153,16 @@ export function ChannelsPage() {
 
       if (success && Array.isArray(responseData)) {
         const options: SearchOption[] = responseData.map((channel: Channel) => ({
-          key: channel.id.toString(),
+          key: String(channelRef(channel)),
           value: channel.name,
           text: channel.name,
+          // Keep the UUID matchable even though the visible label is the name.
+          keywords: [String(channelRef(channel)), channel.uuid || '', String(channel.id ?? '')].filter(Boolean),
           content: (
             <div className="flex flex-col">
               <div className="font-medium">{channel.name}</div>
               <div className="text-sm text-muted-foreground flex items-center gap-2">
-                {t('channels.search.id_label')}: {channel.id} • {renderChannelTypeBadge(channel.type)} •{' '}
+                {t('channels.search.id_label')}: {String(channelRef(channel))} • {renderChannelTypeBadge(channel.type)} •{' '}
                 {renderStatusBadge(channel.status, channel.priority)}
               </div>
             </div>
@@ -215,32 +178,7 @@ export function ChannelsPage() {
     }
   };
 
-  const performSearch = async () => {
-    if (!searchKeyword.trim()) {
-      return load(0, pageSize);
-    }
-
-    setLoading(true);
-    try {
-      // Unified API call - complete URL with /api prefix
-      let url = `/api/channel/search?keyword=${encodeURIComponent(searchKeyword)}`;
-      if (sortBy) url += `&sort=${sortBy}&order=${sortOrder}`;
-      url += `&size=${pageSize}`;
-
-      const res = await api.get(url);
-      const { success, data: responseData } = res.data;
-
-      if (success) {
-        setData(responseData || []);
-        setPageIndex(0);
-        setTotal(responseData?.length || 0);
-      }
-    } catch (error) {
-      console.error('Search failed:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const performSearch = () => load(0, pageSize, searchKeyword.trim());
 
   // Load initial data
   useEffect(() => {
@@ -265,31 +203,59 @@ export function ChannelsPage() {
     }
   }, [sortBy, sortOrder]);
 
-  const manage = async (id: number, action: 'enable' | 'disable' | 'delete' | 'test', index?: number) => {
+  const manage = async (id: string | number, action: 'enable' | 'disable' | 'delete' | 'test', index?: number) => {
     try {
       if (action === 'delete') {
-        if (!confirm(t('channels.confirm.delete'))) return;
+        const targetChannel = data.find((channel) => String(channelRef(channel)) === String(id) || String(channel.id) === String(id));
+        const confirmed = await confirmAction({
+          title: t('channels.confirm.delete_title', 'Delete Channel'),
+          description: t('channels.confirm.delete'),
+          details: [
+            {
+              label: t('channels.columns.name'),
+              value: targetChannel?.name || '-',
+            },
+            {
+              label: t('channels.columns.type'),
+              value: targetChannel ? getChannelTypeLabel(targetChannel.type) : '-',
+            },
+            {
+              label: t('channels.search.id_label'),
+              value: id,
+            },
+          ],
+        });
+        if (!confirmed) return;
         // Unified API call - complete URL with /api prefix
         const res = await api.delete(`/api/channel/${id}`);
-        if (res.data?.success) {
-          if (searchKeyword.trim()) {
-            performSearch();
-          } else {
-            load(pageIndex, pageSize);
-          }
+        if (!res.data?.success) {
+          notify({
+            type: 'error',
+            title: t('channels.notifications.delete_failed_title', 'Delete failed'),
+            message: res.data?.message || t('channels.notifications.delete_failed_message', 'Failed to delete channel.'),
+          });
+          return;
+        }
+        if (searchKeyword.trim()) {
+          performSearch();
+        } else {
+          load(pageIndex, pageSize);
         }
         return;
       }
 
       if (action === 'test') {
         // Unified API call - complete URL with /api prefix
-        const res = await api.get(`/api/channel/test/${id}`);
-        const { success, time, message } = res.data;
-        if (index !== undefined) {
+        const res = await api.post(`/api/channel/test/${id}`);
+        const { success, time, message, skipped } = res.data;
+        // A skipped channel was never probed (it serves no chat-capable
+        // endpoint), so leave its recorded latency untouched rather than
+        // stamping it as "tested just now, 0 ms".
+        if (index !== undefined && !skipped) {
           const newData = [...data];
           newData[index] = {
             ...newData[index],
-            response_time: time,
+            response_time: time * 1000,
             test_time: Date.now(),
           };
           setData(newData);
@@ -298,6 +264,12 @@ export function ChannelsPage() {
           notify({
             type: 'success',
             message: t('channels.notifications.test_success'),
+          });
+        } else if (skipped) {
+          notify({
+            type: 'info',
+            title: t('channels.notifications.test_skipped_title'),
+            message: message || t('channels.notifications.test_skipped_message'),
           });
         } else {
           notify({
@@ -310,24 +282,47 @@ export function ChannelsPage() {
       }
 
       // Enable/disable - send status_only to avoid overwriting other fields
-      const payload = { id, status: action === 'enable' ? 1 : 2 };
+      const payload = { ...channelRefPayload(id), status: action === 'enable' ? 1 : 2 };
       const res = await api.put('/api/channel/?status_only=1', payload);
-      if (res.data?.success) {
-        if (searchKeyword.trim()) {
-          performSearch();
-        } else {
-          load(pageIndex, pageSize);
-        }
+      if (!res.data?.success) {
+        notify({
+          type: 'error',
+          title: t('channels.notifications.status_failed_title', 'Update failed'),
+          message: res.data?.message || t('channels.notifications.status_failed_message', 'Failed to update channel status.'),
+        });
+        return;
+      }
+      if (searchKeyword.trim()) {
+        performSearch();
+      } else {
+        load(pageIndex, pageSize);
       }
     } catch (error) {
       console.error(`Failed to ${action} channel:`, error);
+      notify({
+        type: 'error',
+        title:
+          action === 'delete'
+            ? t('channels.notifications.delete_failed_title', 'Delete failed')
+            : t('channels.notifications.status_failed_title', 'Update failed'),
+        message:
+          error instanceof Error
+            ? error.message
+            : action === 'delete'
+              ? t('channels.notifications.delete_failed_message', 'Failed to delete channel.')
+              : t('channels.notifications.status_failed_message', 'Failed to update channel status.'),
+      });
     }
   };
 
-  const updateTestingModel = async (id: number, testingModel: string | null) => {
+  const duplicateAction = useDuplicateChannel(() => latestListRefresh.current?.());
+
+  /** duplicateChannel identifies the selected channel for the shared one-click duplicate interaction. */
+  const duplicateChannel = (channel: Channel) => duplicateAction.duplicate(channelRef(channel));
+
+  const updateTestingModel = async (channel: Channel, testingModel: string | null) => {
     try {
-      const current = data.find((c) => c.id === id);
-      const payload: any = { id, name: current?.name };
+      const payload: any = { ...channelRefPayload(channelRef(channel)), name: channel.name };
       // When null, let backend clear it (auto-cheapest)
       if (testingModel === null) {
         payload.testing_model = null;
@@ -338,7 +333,7 @@ export function ChannelsPage() {
       const res = await api.put('/api/channel/', payload);
       if (res.data?.success) {
         // Update local row to reflect change
-        setData((prev) => prev.map((ch) => (ch.id === id ? { ...ch, testing_model: testingModel } : ch)));
+        setData((prev) => prev.map((ch) => (sameChannelRef(ch, channel) ? { ...ch, testing_model: testingModel } : ch)));
         notify({
           type: 'success',
           message: t('channels.notifications.testing_model_saved'),
@@ -361,198 +356,113 @@ export function ChannelsPage() {
     }
   };
 
-  const handleBulkTest = async () => {
-    setBulkTesting(true);
+  const handlePriorityUpdate = async (channel: Channel, newPriority: number) => {
+    if ((channel.priority ?? 0) === newPriority) return;
     try {
-      // Unified API call - complete URL with /api prefix
-      await api.get('/api/channel/test');
-      load(pageIndex, pageSize);
-      notify({
-        type: 'info',
-        message: t('channels.notifications.bulk_test_started'),
+      const res = await api.put('/api/channel/', {
+        ...channelRefPayload(channelRef(channel)),
+        name: channel.name,
+        priority: newPriority,
       });
+      if (res.data?.success) {
+        setData((prev) => prev.map((row) => (sameChannelRef(row, channel) ? { ...row, priority: newPriority } : row)));
+        notify({
+          type: 'success',
+          message: t('channels.notifications.priority_saved', 'Priority updated.'),
+        });
+      } else {
+        notify({
+          type: 'error',
+          title: t('channels.notifications.priority_failed_title', 'Update failed'),
+          message: res.data?.message || t('channels.notifications.priority_failed_message', 'Failed to update priority.'),
+        });
+      }
     } catch (error) {
-      console.error('Bulk test failed:', error);
+      console.error('Failed to update priority:', error);
       notify({
         type: 'error',
-        title: t('channels.notifications.bulk_test_failed_title'),
-        message: error instanceof Error ? error.message : t('channels.notifications.test_failed_message'),
+        title: t('channels.notifications.priority_failed_title', 'Update failed'),
+        message: error instanceof Error ? error.message : t('channels.notifications.priority_failed_message', 'Failed to update priority.'),
+      });
+    }
+  };
+
+  const handleBalanceRefresh = async (channel: Channel) => {
+    const ref = channelRef(channel);
+    setRefreshingBalanceIds((prev) => {
+      const next = new Set(prev);
+      next.add(ref);
+      return next;
+    });
+    try {
+      const res = await api.post(`/api/channel/update_balance/${ref}`);
+      const { success, message, balance, balance_updated_time } = res.data || {};
+      if (success) {
+        setData((prev) =>
+          prev.map((row) =>
+            sameChannelRef(row, channel)
+              ? {
+                  ...row,
+                  balance: typeof balance === 'number' ? balance : row.balance,
+                  balance_updated_time: typeof balance_updated_time === 'number' ? balance_updated_time : Math.floor(Date.now() / 1000),
+                }
+              : row
+          )
+        );
+        notify({
+          type: 'success',
+          message: t('channels.notifications.balance_success', 'Balance refreshed.'),
+        });
+      } else {
+        notify({
+          type: 'error',
+          title: t('channels.notifications.balance_failed_title', 'Balance refresh failed'),
+          message: message || t('channels.notifications.balance_failed_message', 'Failed to refresh balance.'),
+        });
+      }
+    } catch (error) {
+      console.error('Failed to refresh balance:', error);
+      notify({
+        type: 'error',
+        title: t('channels.notifications.balance_failed_title', 'Balance refresh failed'),
+        message: error instanceof Error ? error.message : t('channels.notifications.balance_failed_message', 'Failed to refresh balance.'),
       });
     } finally {
-      setBulkTesting(false);
-    }
-  };
-
-  const handleDeleteDisabled = async () => {
-    if (!confirm(t('channels.confirm.delete_disabled'))) return;
-
-    try {
-      // Unified API call - complete URL with /api prefix
-      await api.delete('/api/channel/disabled');
-      load(pageIndex, pageSize);
-      notify({
-        type: 'success',
-        message: t('channels.notifications.delete_disabled_success'),
-      });
-    } catch (error) {
-      console.error('Failed to delete disabled channels:', error);
-      notify({
-        type: 'error',
-        title: t('channels.notifications.delete_failed_title'),
-        message: error instanceof Error ? error.message : t('channels.notifications.delete_failed_message'),
+      setRefreshingBalanceIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ref);
+        return next;
       });
     }
   };
 
-  const columns: ColumnDef<Channel>[] = [
-    {
-      accessorKey: 'id',
-      header: t('channels.columns.id'),
-      cell: ({ row }) => <span className="font-mono text-sm">{row.original.id}</span>,
-    },
-    {
-      accessorKey: 'name',
-      header: t('channels.columns.name'),
-      cell: ({ row }) => <div className="font-medium">{row.original.name}</div>,
-    },
-    {
-      accessorKey: 'type',
-      header: t('channels.columns.type'),
-      cell: ({ row }) => renderChannelTypeBadge(row.original.type),
-    },
-    {
-      accessorKey: 'status',
-      header: t('channels.columns.status'),
-      cell: ({ row }) => renderStatusBadge(row.original.status, row.original.priority),
-    },
-    {
-      accessorKey: 'group',
-      header: t('channels.columns.group'),
-      cell: ({ row }) => <span className="text-sm">{row.original.group || t('channels.group_default')}</span>,
-    },
-    {
-      accessorKey: 'priority',
-      header: t('channels.columns.priority'),
-      cell: ({ row }) => <span className="font-mono text-sm">{row.original.priority || 0}</span>,
-    },
-    {
-      accessorKey: 'weight',
-      header: t('channels.columns.weight'),
-      cell: ({ row }) => <span className="font-mono text-sm">{row.original.weight || 0}</span>,
-    },
-    {
-      accessorKey: 'response_time',
-      header: t('channels.columns.response'),
-      cell: ({ row }) => {
-        const responseTime = row.original.response_time;
-        const testTime = row.original.test_time;
-        const responseTitle = `${t('channels.response.prefix')} ${responseTime ? `${responseTime}ms` : t('channels.response.not_tested')}${
-          testTime
-            ? ` (${t('channels.response.tested_at', {
-                local: formatTimestamp(testTime),
-                utc: formatTimestamp(testTime, { timeZone: 'UTC' }),
-              })})`
-            : ''
-        }`;
-        return (
-          <div className="text-center" title={responseTitle}>
-            {formatResponseTime(responseTime)}
-            {testTime && (
-              <div className="text-xs text-muted-foreground">
-                <TimestampDisplay timestamp={testTime} className="font-mono" />
-              </div>
-            )}
-          </div>
-        );
-      },
-    },
-    {
-      accessorKey: 'testing_model',
-      header: t('channels.columns.testing_model'),
-      cell: ({ row }) => {
-        const ch = row.original;
-        const models = (ch.models || '')
-          .split(',')
-          .map((m) => m.trim())
-          .filter(Boolean)
-          .sort();
-        const value = ch.testing_model ?? ''; // empty => Auto (cheapest)
-        return (
-          <div className="w-[140px] md:w-[160px] max-w-[220px]">
-            <select
-              className="w-full border rounded px-2 py-1 text-sm bg-background"
-              value={value}
-              aria-label={t('channels.columns.testing_model')}
-              onChange={(e) => {
-                const v = e.target.value;
-                updateTestingModel(ch.id, v === '' ? null : v);
-              }}
-            >
-              <option value="">{t('channels.testing.auto')}</option>
-              {models.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          </div>
-        );
-      },
-    },
-    {
-      accessorKey: 'created_time',
-      header: t('channels.columns.created'),
-      cell: ({ row }) => <TimestampDisplay timestamp={row.original.created_time} className="text-sm font-mono" />,
-    },
-    {
-      header: t('channels.columns.actions'),
-      cell: ({ row }) => {
-        const channel = row.original;
-        return (
-          <ResponsiveActionGroup className="sm:items-center">
-            <ListActionButton
-              variant="outline"
-              size="sm"
-              onClick={() => navigate(`/channels/edit/${channel.id}`)}
-              className="gap-1"
-              icon={<Settings className="h-3 w-3" />}
-            >
-              {t('channels.actions.edit')}
-            </ListActionButton>
-            <ListActionButton
-              variant="outline"
-              size="sm"
-              onClick={() => manage(channel.id, channel.status === 1 ? 'disable' : 'enable')}
-              className={cn(
-                'gap-1',
-                channel.status === 1 ? 'text-orange-600 hover:text-orange-700' : 'text-green-600 hover:text-green-700'
-              )}
-            >
-              {channel.status === 1 ? t('channels.actions.disable') : t('channels.actions.enable')}
-            </ListActionButton>
-            <ListActionButton
-              variant="outline"
-              size="sm"
-              onClick={() => manage(channel.id, 'test', row.index)}
-              className="gap-1"
-              icon={<FlaskConical className="h-3 w-3" />}
-            >
-              {t('channels.actions.test')}
-            </ListActionButton>
-            <ListActionButton
-              variant="destructive"
-              size="sm"
-              onClick={() => manage(channel.id, 'delete')}
-              className="gap-1"
-              icon={<Trash2 className="h-3 w-3" />}
-            >
-              {t('channels.actions.delete')}
-            </ListActionButton>
-          </ResponsiveActionGroup>
-        );
-      },
-    },
-  ];
+  const resetModels = useChannelModelReset(() => load(pageIndex, pageSize));
+  const selectedActions = useSelectedChannelActions(selection, searchKeyword.trim(), () => load(pageIndex, pageSize));
+  const selectionDisabled = loading || selectedActions.busy || resetModels.busy || searchKeyword.trim() !== appliedKeyword;
+  const batchDisabled = selectionDisabled || !selection.hasSelection || selection.selectedCount(total) === 0;
+  const renderResetAction = (channel: Channel, compact = false) => (
+    <ChannelModelResetButton
+      channel={channel}
+      compact={compact}
+      disabled={loading || resetModels.busy || selectedActions.busy}
+      onReset={resetModels.resetChannel}
+    />
+  );
+
+  const columns = createChannelColumns({
+    t,
+    navigate,
+    refreshingBalanceIds,
+    renderChannelTypeBadge,
+    renderStatusBadge,
+    renderResetAction,
+    onPriorityUpdate: handlePriorityUpdate,
+    onBalanceRefresh: handleBalanceRefresh,
+    onTestingModelUpdate: updateTestingModel,
+    onDuplicate: duplicateChannel,
+    duplicatingIds: duplicateAction.pending,
+    onManage: manage,
+  });
 
   const handlePageChange = (newPageIndex: number, newPageSize: number) => {
     updateSearchParamPage(newPageIndex);
@@ -581,71 +491,89 @@ export function ChannelsPage() {
     }
   };
 
-  const toolbarActions = (
-    <div className={cn('flex gap-2 flex-wrap max-w-full', isMobile ? 'flex-col w-full' : 'items-center')}>
-      <div className="flex gap-2 w-full md:w-auto">
-        <Button
-          variant="outline"
-          onClick={handleBulkTest}
-          disabled={bulkTesting || loading}
-          className={cn('gap-2 flex-1 md:flex-none whitespace-nowrap', isMobile ? 'touch-target' : '')}
-          size="sm"
-        >
-          {bulkTesting ? <RefreshCw className="h-4 w-4 animate-spin" /> : <FlaskConical className="h-4 w-4" />}
-          {isMobile ? t('channels.toolbar.test_all_mobile') : t('channels.toolbar.test_all')}
-        </Button>
-        <Button
-          variant="destructive"
-          onClick={handleDeleteDisabled}
-          className={cn('gap-2 flex-1 md:flex-none whitespace-nowrap', isMobile ? 'touch-target' : '')}
-          size="sm"
-        >
-          <Trash2 className="h-4 w-4" />
-          {isMobile ? t('channels.toolbar.delete_disabled_mobile') : t('channels.toolbar.delete_disabled')}
-        </Button>
-      </div>
-    </div>
-  );
+  const batchActions: TableBatchAction[] = [
+    {
+      id: 'enable',
+      label: t('table_selection.enable'),
+      icon: <CheckCircle className="h-4 w-4" />,
+      onSelect: () => selectedActions.run('enable'),
+    },
+    {
+      id: 'disable',
+      label: t('table_selection.disable'),
+      icon: <Ban className="h-4 w-4" />,
+      onSelect: () => selectedActions.run('disable'),
+    },
+    {
+      id: 'reset',
+      label: t('table_selection.reset'),
+      icon: <RotateCcw className="h-4 w-4" />,
+      onSelect: () => selectedActions.run('reset'),
+    },
+    {
+      id: 'test',
+      label: t('table_selection.test'),
+      icon: <FlaskConical className="h-4 w-4" />,
+      onSelect: () => selectedActions.run('test'),
+    },
+    {
+      id: 'delete_disabled',
+      label: t('table_selection.delete_disabled'),
+      icon: <Trash2 className="h-4 w-4" />,
+      onSelect: () => selectedActions.run('delete_disabled'),
+      destructive: true,
+    },
+  ];
 
   return (
-    <ResponsivePageContainer
-      title={t('channels.title')}
-      description={t('channels.description')}
-      actions={
-        <Button
-          onClick={() => navigate('/channels/add')}
-          className={cn('gap-2 whitespace-nowrap', isMobile ? 'w-full touch-target' : '')}
-          size={isMobile ? 'sm' : 'md'}
-        >
-          <Plus className="h-4 w-4" />
-          {isMobile ? t('channels.actions.add_mobile') : t('channels.actions.add')}
-        </Button>
-      }
-    >
-      <Card className="border-0 md:border shadow-none md:shadow-sm">
-        <CardContent className={cn(isMobile ? 'p-2' : 'p-6')}>
+    <>
+      <ResponsivePageContainer
+        title={t('channels.title')}
+        description={t('channels.description')}
+        actions={
+          <Button
+            onClick={() => navigate('/channels/add')}
+            className={cn('gap-2 whitespace-nowrap', isMobile ? 'w-full touch-target' : '')}
+            size={isMobile ? 'sm' : 'md'}
+          >
+            <Plus className="h-4 w-4" />
+            {isMobile ? t('channels.actions.add_mobile') : t('channels.actions.add')}
+          </Button>
+        }
+      >
+        <ListTableCard>
+          {resetModels.report}
+          {selectedActions.report}
           <EnhancedDataTable
+            selection={selection}
+            selectionDisabled={selectionDisabled}
             columns={columns}
             data={data}
             floatingRowActions={(row) => (
               <div className="flex items-center gap-1">
                 <ListActionButton
-                  onClick={() => navigate(`/channels/edit/${row.id}`)}
+                  onClick={() => navigate(`/channels/edit/${channelRef(row)}`)}
                   title={t('channels.actions.edit')}
                   aria-label={t('channels.actions.edit')}
                   icon={<Settings className="h-4 w-4" />}
                 />
+                <DuplicateAction
+                  onDuplicate={() => duplicateChannel(row)}
+                  pending={duplicateAction.pending.has(String(channelRef(row)))}
+                  compact
+                />
+                {renderResetAction(row, true)}
                 <ListActionButton
-                  onClick={() => manage(row.id, row.status === 1 ? 'disable' : 'enable')}
+                  onClick={() => manage(channelRef(row), row.status === 1 ? 'disable' : 'enable')}
                   title={row.status === 1 ? t('channels.actions.disable') : t('channels.actions.enable')}
                   aria-label={row.status === 1 ? t('channels.actions.disable') : t('channels.actions.enable')}
-                  className={row.status === 1 ? 'text-orange-600 hover:text-orange-700' : 'text-green-600 hover:text-green-700'}
+                  className={row.status === 1 ? 'text-warning hover:text-warning/80' : 'text-success hover:text-success/80'}
                   icon={row.status === 1 ? <Ban className="h-4 w-4" /> : <CheckCircle className="h-4 w-4" />}
                 />
                 <ListActionButton
                   onClick={() => {
-                    const idx = data.findIndex((c) => c.id === row.id);
-                    manage(row.id, 'test', idx !== -1 ? idx : undefined);
+                    const idx = data.findIndex((c) => sameChannelRef(c, row));
+                    manage(channelRef(row), 'test', idx !== -1 ? idx : undefined);
                   }}
                   title={t('channels.actions.test')}
                   aria-label={t('channels.actions.test')}
@@ -666,19 +594,26 @@ export function ChannelsPage() {
             searchLoading={searchLoading}
             onSearchChange={searchChannels}
             onSearchValueChange={setSearchKeyword}
+            onSearchSelect={(key) => navigate(`/channels/edit/${key}`)}
             onSearchSubmit={performSearch}
             searchPlaceholder={t('channels.search.placeholder')}
             allowSearchAdditions={true}
-            toolbarActions={toolbarActions}
+            batchActions={batchActions}
+            batchActionsDisabled={batchDisabled}
+            batchActionsBusy={selectedActions.busy}
             onRefresh={refresh}
             loading={loading}
             emptyMessage={t('channels.empty')}
             mobileCardLayout={true}
-            hideColumnsOnMobile={['created_time', 'response_time']}
+            hideColumnsOnMobile={['created_time', 'response_time', 'balance']}
             compactMode={isMobile}
           />
-        </CardContent>
-      </Card>
-    </ResponsivePageContainer>
+        </ListTableCard>
+      </ResponsivePageContainer>
+
+      <ConfirmActionDialog />
+      {resetModels.confirmation}
+      {selectedActions.confirmation}
+    </>
   );
 }

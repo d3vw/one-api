@@ -11,29 +11,29 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Laisky/one-api/relay/adaptor/jina"
+
 	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/ctxkey"
-	"github.com/songquanpeng/one-api/common/graceful"
-	"github.com/songquanpeng/one-api/common/helper"
-	"github.com/songquanpeng/one-api/common/metrics"
-	"github.com/songquanpeng/one-api/common/tracing"
-	"github.com/songquanpeng/one-api/model"
-	"github.com/songquanpeng/one-api/relay"
-	"github.com/songquanpeng/one-api/relay/adaptor"
-	"github.com/songquanpeng/one-api/relay/adaptor/openai"
-	"github.com/songquanpeng/one-api/relay/billing"
-	"github.com/songquanpeng/one-api/relay/channeltype"
-	"github.com/songquanpeng/one-api/relay/controller/validator"
-	metalib "github.com/songquanpeng/one-api/relay/meta"
-	relaymodel "github.com/songquanpeng/one-api/relay/model"
-	"github.com/songquanpeng/one-api/relay/pricing"
-	"github.com/songquanpeng/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/common"
+	"github.com/Laisky/one-api/common/ctxkey"
+	"github.com/Laisky/one-api/common/helper"
+	"github.com/Laisky/one-api/common/metrics"
+	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay"
+	"github.com/Laisky/one-api/relay/adaptor"
+	"github.com/Laisky/one-api/relay/adaptor/cohere"
+	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/billing"
+	"github.com/Laisky/one-api/relay/channeltype"
+	"github.com/Laisky/one-api/relay/controller/validator"
+	metalib "github.com/Laisky/one-api/relay/meta"
+	relaymodel "github.com/Laisky/one-api/relay/model"
+	"github.com/Laisky/one-api/relay/pricing"
+	"github.com/Laisky/one-api/relay/relaymode"
 )
 
 // RelayRerankHelper handles POST /v1/rerank requests using the dedicated DTO pipeline.
@@ -58,16 +58,41 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	metalib.Set2Context(c, meta)
 
 	channelModelRatio, _ := getChannelRatios(c)
-	pricingAdaptor := relay.GetAdaptor(meta.ChannelType)
-	modelRatio := pricing.GetModelRatioWithThreeLayers(rerankRequest.Model, channelModelRatio, pricingAdaptor)
-	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
-	totalQuota := int64(math.Ceil(modelRatio * groupRatio))
-	if modelRatio > 0 && totalQuota == 0 {
-		totalQuota = 1
+	channelModelConfigs := getChannelModelConfigs(c)
+	pricingAdaptor := resolvePricingAdaptor(meta)
+	modelRatio := pricing.ResolveModelRatioAt(rerankRequest.Model, channelModelConfigs, channelModelRatio, pricingAdaptor, meta.StartTime)
+	modelConfig, hasModelConfig := pricing.ResolveModelConfig(rerankRequest.Model, channelModelConfigs, pricingAdaptor, meta.StartTime)
+	perCallBilling := hasModelConfig && modelConfig.PerCall != nil && modelConfig.PerCall.HasData()
+	// A present operator free-search contract must not fall through the legacy
+	// nonzero-ratio resolver to the provider's paid catalog default.
+	if perCallBilling && meta.ChannelType == channeltype.Cohere && modelConfig.Ratio == 0 && modelConfig.PerCall.UsdPerThousandCalls == 0 {
+		modelRatio = 0
 	}
+	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
 
 	promptTokens := countRerankPromptTokens(ctx, rerankRequest)
+	if meta.ChannelType == channeltype.Jina {
+		budget, err := jina.QuoteRerank(rerankRequest)
+		if err != nil {
+			return openai.ErrorWrapper(err, "unbounded_jina_request", http.StatusBadRequest)
+		}
+		jina.StoreBillingBudget(c, budget)
+		promptTokens = budget.Input
+	}
 	meta.PromptTokens = promptTokens
+	totalQuota := calculateRerankQuota(promptTokens, modelRatio, groupRatio, perCallBilling)
+	if perCallBilling && meta.ChannelType == channeltype.Cohere {
+		units, quoteErr := cohere.QuoteRerankSearchUnits(rerankRequest, modelConfig.ContextLength)
+		if quoteErr != nil {
+			return openai.ErrorWrapper(quoteErr, "unbounded_cohere_rerank_request", http.StatusBadRequest)
+		}
+		var valid bool
+		totalQuota, valid = cohereSearchUnitsQuota(units, modelRatio, groupRatio)
+		if !valid {
+			return openai.ErrorWrapper(errors.New("Cohere rerank quota is not representable"), "invalid_cohere_rerank_quota", http.StatusBadRequest)
+		}
+		lg.Debug("quoted Cohere rerank aggregate allowance", zap.Int64("search_units", units), zap.Int64("quota", totalQuota))
+	}
 
 	preConsumedQuota, bizErr := preConsumeRerankQuota(c, totalQuota, meta)
 	if bizErr != nil {
@@ -77,10 +102,15 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			zap.String("err_msg", bizErr.Message))
 		return bizErr
 	}
+	markPreConsumed(c, preConsumedQuota)
+	defer billingAuditSafetyNet(c)
+
+	provisionalLogId := recordProvisionalLog(c, meta, rerankRequest.Model, preConsumedQuota)
+	c.Set(ctxkey.ProvisionalLogId, provisionalLogId)
 
 	adaptorImpl := relay.GetAdaptor(meta.APIType)
 	if adaptorImpl == nil {
-		billing.ReturnPreConsumedQuota(ctx, preConsumedQuota, meta.TokenId)
+		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "invalid_api_type")
 		preConsumedQuota = 0
 		return openai.ErrorWrapper(errors.Errorf("invalid api type: %d", meta.APIType), "invalid_api_type", http.StatusBadRequest)
 	}
@@ -88,7 +118,7 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	requestBody, err := prepareRerankRequestBody(c, meta, adaptorImpl, rerankRequest)
 	if err != nil {
-		billing.ReturnPreConsumedQuota(ctx, preConsumedQuota, meta.TokenId)
+		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "convert_request_failed")
 		return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
 	}
 
@@ -97,7 +127,7 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	resp, err := adaptorImpl.DoRequest(c, meta, requestBody)
 	if err != nil {
-		billing.ReturnPreConsumedQuota(ctx, preConsumedQuota, meta.TokenId)
+		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "do_request_failed")
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
 
@@ -116,11 +146,9 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	}
 
 	if isErrorHappened(meta, resp) {
-		graceful.GoCritical(ctx, "returnPreConsumedQuota", func(cctx context.Context) {
-			billing.ReturnPreConsumedQuota(cctx, preConsumedQuota, meta.TokenId)
-		})
+		scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, "upstream_http_error")
 		if requestId != "" {
-			if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, 0); err != nil {
+			if err := recordZeroCostAfterFailure(c, quotaId, requestId); err != nil {
 				lg.Warn("update user request cost to zero failed", zap.Error(err))
 			}
 		}
@@ -136,11 +164,9 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	}
 	if respErr != nil {
 		if usage == nil {
-			graceful.GoCritical(ctx, "returnPreConsumedQuota", func(cctx context.Context) {
-				billing.ReturnPreConsumedQuota(cctx, preConsumedQuota, meta.TokenId)
-			})
+			scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, "do_response_failed_without_usage")
 			if requestId != "" {
-				if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, 0); err != nil {
+				if err := recordZeroCostAfterFailure(c, quotaId, requestId); err != nil {
 					lg.Warn("update user request cost to zero failed", zap.Error(err))
 				}
 			}
@@ -148,8 +174,13 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		}
 	}
 
-	billing.ReturnPreConsumedQuota(ctx, preConsumedQuota, meta.TokenId)
-	preConsumedQuota = 0
+	// Refund any pre-consumed quota that is safe to return (no-op on the
+	// forwarded success path). Do NOT zero preConsumedQuota here: postConsume
+	// settles via delta (quotaDelta = totalQuota - preConsumedQuota), so the
+	// kept pre-consume plus the delta equals exactly one charge. Zeroing it
+	// would make postConsume recharge the full totalQuota on top of the
+	// still-deducted pre-consume, double charging the user. Mirrors text.go.
+	// Successful dispatch retains its hold for the single final delta settlement below.
 
 	if usage != nil {
 		userIdStr := strconv.Itoa(meta.UserId)
@@ -169,7 +200,7 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		apiType := relaymode.String(meta.Mode)
 		tokenId := strconv.Itoa(meta.TokenId)
 
-		metrics.GlobalRecorder.RecordRelayRequest(
+		metrics.Recorder().RecordRelayRequest(
 			meta.StartTime,
 			meta.ChannelId,
 			channeltype.IdToName(meta.ChannelType),
@@ -185,8 +216,8 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			0,
 		)
 
-		userBalance := float64(c.GetInt64(ctxkey.UserQuota))
-		metrics.GlobalRecorder.RecordUserMetrics(
+		userBalance := float64(getUserQuotaFromContext(c))
+		metrics.Recorder().RecordUserMetrics(
 			userIdStr,
 			username,
 			group,
@@ -196,45 +227,31 @@ func RelayRerankHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			userBalance,
 		)
 
-		metrics.GlobalRecorder.RecordModelUsage(meta.ActualModelName, channeltype.IdToName(meta.ChannelType), time.Since(meta.StartTime))
+		metrics.Recorder().RecordModelUsage(meta.ActualModelName, channeltype.IdToName(meta.ChannelType), time.Since(meta.StartTime))
 	}
 
-	graceful.GoCritical(gmw.BackgroundCtx(c), "postBillingRerank", func(bctx context.Context) {
-		baseBillingTimeout := time.Duration(config.BillingTimeoutSec) * time.Second
-		bctx, cancel := context.WithTimeout(gmw.BackgroundCtx(c), baseBillingTimeout)
-		defer cancel()
-
-		done := make(chan bool, 1)
-		var quota int64
-
-		go func() {
-			quota = postConsumeRerankQuota(bctx, usage, meta, rerankRequest, preConsumedQuota, totalQuota, modelRatio, groupRatio)
-			if requestId != "" {
-				if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, quota); err != nil {
-					lg.Error("update user request cost failed", zap.Error(err), zap.String("request_id", requestId))
-				}
-			}
-			done <- true
-		}()
-
-		select {
-		case <-done:
-		case <-bctx.Done():
-			if bctx.Err() == context.DeadlineExceeded && usage != nil {
-				estimatedQuota := float64(totalQuota)
-				elapsedTime := time.Since(meta.StartTime)
-				lg.Error("CRITICAL BILLING TIMEOUT",
-					zap.String("model", rerankRequest.Model),
-					zap.String("requestId", requestId),
-					zap.Int("userId", meta.UserId),
-					zap.Int64("estimatedQuota", int64(estimatedQuota)),
-					zap.Duration("elapsedTime", elapsedTime))
-				metrics.GlobalRecorder.RecordBillingTimeout(meta.UserId, meta.ChannelId, rerankRequest.Model, estimatedQuota, elapsedTime)
+	markBillingReconciled(c)
+	runPostBillingWithTimeout(detachForBilling(c), "postBillingRerank", lg, postBillingTimeoutInfo{
+		userID:              meta.UserId,
+		channelID:           meta.ChannelId,
+		model:               rerankRequest.Model,
+		requestID:           requestId,
+		startTime:           meta.StartTime,
+		estimatedQuota:      func() float64 { return float64(totalQuota) },
+		guardTimeoutLog:     func() bool { return usage != nil },
+		logMessage:          "CRITICAL BILLING TIMEOUT",
+		includeElapsedField: true,
+	}, func(ctx context.Context) {
+		quota := postConsumeRerankQuota(ctx, usage, meta, rerankRequest, preConsumedQuota, totalQuota, modelRatio, groupRatio, perCallBilling)
+		if requestId != "" {
+			if err := model.UpdateUserRequestCostQuotaByRequestID(quotaId, requestId, quota); err != nil {
+				lg.Error("update user request cost failed", zap.Error(err), zap.String("request_id", requestId))
 			}
 		}
 	})
 
-	return nil
+	markResponseSettlement(c, usage, respErr)
+	return respErr
 }
 
 func getAndValidateRerankRequest(c *gin.Context) (*relaymodel.RerankRequest, error) {
@@ -243,7 +260,7 @@ func getAndValidateRerankRequest(c *gin.Context) (*relaymodel.RerankRequest, err
 		return nil, errors.Wrap(err, "get request body")
 	}
 
-	if err := validator.ValidateUnknownParameters(rawBody); err != nil {
+	if err := validator.ValidateUnknownParametersWithContext(c, rawBody); err != nil {
 		return nil, errors.Wrap(err, "unknown parameter validation failed")
 	}
 
@@ -253,7 +270,7 @@ func getAndValidateRerankRequest(c *gin.Context) (*relaymodel.RerankRequest, err
 	}
 
 	if err := rerankRequest.Normalize(); err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "normalize rerank request")
 	}
 
 	if err := validator.ValidateRerankRequest(rerankRequest); err != nil {
@@ -263,9 +280,20 @@ func getAndValidateRerankRequest(c *gin.Context) (*relaymodel.RerankRequest, err
 	return rerankRequest, nil
 }
 
+// prepareRerankRequestBody converts a cloned rerank request and returns its JSON
+// body. Structured inputs require an adaptor that explicitly supports them.
 func prepareRerankRequestBody(c *gin.Context, meta *metalib.Meta, adaptorImpl adaptor.Adaptor, request *relaymodel.RerankRequest) (io.Reader, error) {
 	if request == nil {
 		return nil, errors.New("rerank request is nil")
+	}
+
+	// Native objects must never degrade into accounting placeholders on a
+	// text-only adaptor, including when channel fallback selects another provider.
+	if request.HasStructuredInput() {
+		structured, ok := adaptorImpl.(adaptor.StructuredRerankAdaptor)
+		if !ok || !structured.SupportsStructuredRerank() {
+			return nil, errors.Errorf("structured rerank inputs are not supported by adaptor %s", adaptorImpl.GetChannelName())
+		}
 	}
 
 	if rerankAdaptor, ok := adaptorImpl.(adaptor.RerankAdaptor); ok {
@@ -300,42 +328,39 @@ func countRerankPromptTokens(ctx context.Context, request *relaymodel.RerankRequ
 	return tokens
 }
 
-func preConsumeRerankQuota(c *gin.Context, perCallQuota int64, meta *metalib.Meta) (int64, *relaymodel.ErrorWithStatusCode) {
-	ctx := gmw.Ctx(c)
-	lg := gmw.GetLogger(c)
-
-	if perCallQuota < 0 {
-		perCallQuota = 0
-	}
-	if perCallQuota == 0 {
-		return 0, nil
+// calculateRerankQuota computes either token-priced or flat per-call rerank quota.
+func calculateRerankQuota(promptTokens int, modelRatio float64, groupRatio float64, perCall bool) int64 {
+	if modelRatio <= 0 || groupRatio <= 0 {
+		return 0
 	}
 
-	tokenQuota := c.GetInt64(ctxkey.TokenQuota)
-	tokenQuotaUnlimited := c.GetBool(ctxkey.TokenQuotaUnlimited)
-	userQuota, err := model.CacheGetUserQuota(ctx, meta.UserId)
-	if err != nil {
-		return perCallQuota, openai.ErrorWrapper(err, "get_user_quota_failed", http.StatusInternalServerError)
+	units := 1.0
+	if !perCall {
+		if promptTokens <= 0 {
+			return 0
+		}
+		units = float64(promptTokens)
 	}
-	if userQuota-perCallQuota < 0 {
-		return perCallQuota, openai.ErrorWrapper(errors.New("user quota is not enough"), "insufficient_user_quota", http.StatusForbidden)
+	quota := int64(math.Ceil(units * modelRatio * groupRatio))
+	if quota == 0 {
+		return 1
 	}
-	if err := model.CacheDecreaseUserQuota(ctx, meta.UserId, perCallQuota); err != nil {
-		return perCallQuota, openai.ErrorWrapper(err, "decrease_user_quota_failed", http.StatusInternalServerError)
-	}
-
-	if userQuota > 100*perCallQuota && (tokenQuotaUnlimited || tokenQuota > 100*perCallQuota) {
-		lg.Info("user has enough quota, trusted and no need to pre-consume", zap.Int("user_id", meta.UserId), zap.Int64("user_quota", userQuota))
-		return 0, nil
-	}
-
-	if err := model.PreConsumeTokenQuota(ctx, meta.TokenId, perCallQuota); err != nil {
-		return perCallQuota, openai.ErrorWrapper(err, "pre_consume_token_quota_failed", http.StatusForbidden)
-	}
-
-	return perCallQuota, nil
+	return quota
 }
 
+// preConsumeRerankQuota reserves the calculated rerank charge unless the
+// quote is zero. Jina requests reserve their complete
+// prepared billing allowance. It returns the amount actually reserved.
+func preConsumeRerankQuota(c *gin.Context, perCallQuota int64, meta *metalib.Meta) (int64, *relaymodel.ErrorWithStatusCode) {
+	if meta.ChannelType == channeltype.Jina {
+		return preConsumeJinaQuota(c, meta)
+	}
+	return reservePaidRequestQuota(c, meta, max(int64(0), perCallQuota), "rerank_preconsume")
+}
+
+// postConsumeRerankQuota computes and records the final rerank charge, using
+// measured token or Cohere search usage and retaining uncertain estimates. It returns
+// the total quota submitted for settlement.
 func postConsumeRerankQuota(ctx context.Context,
 	usage *relaymodel.Usage,
 	meta *metalib.Meta,
@@ -343,21 +368,47 @@ func postConsumeRerankQuota(ctx context.Context,
 	preConsumedQuota int64,
 	totalQuota int64,
 	modelRatio float64,
-	groupRatio float64) (quota int64) {
+	groupRatio float64,
+	perCallBilling bool) (quota int64) {
 	quota = max(totalQuota, 0)
+	if !perCallBilling && usage != nil && (usage.PromptTokens > 0 || meta.ChannelType == channeltype.Jina) {
+		quota = calculateRerankQuota(usage.PromptTokens, modelRatio, groupRatio, false)
+	}
 
+	if perCallBilling && meta.ChannelType == channeltype.Cohere {
+		quota = reconcileCohereSearchUnits(usage, quota, modelRatio, groupRatio)
+	}
+	if usage != nil {
+		quota = exactJinaUsageQuota(ctx, meta, usage, quota, preConsumedQuota, modelRatio, 0, groupRatio)
+	}
+	if usage != nil && usage.BillingEstimateReason != "" {
+		quota = max(quota, preConsumedQuota)
+	}
 	quotaDelta := quota - preConsumedQuota
 
-	var requestId string
-	if ginCtx, ok := gmw.GetGinCtxFromStdCtx(ctx); ok {
-		requestId = ginCtx.GetString(ctxkey.RequestId)
-	}
-	traceId := tracing.GetTraceIDFromContext(ctx)
+	// Resolve identifiers from the detached billing snapshot (or, for a synchronous
+	// caller, from the embedded gin context). NEVER read them off a live *gin.Context
+	// here: this can run inside a post-billing goroutine and gin recycles c.
+	billingID := billingIdentityFromContext(ctx)
+	requestId := billingID.requestID
+	provLogID := billingID.provisionalLogID
+	traceId := billingID.traceID
 
 	var promptTokens, completionTokens int
 	if usage != nil {
 		promptTokens = usage.PromptTokens
 		completionTokens = usage.CompletionTokens
+	}
+	billingMode := "token"
+	if perCallBilling {
+		billingMode = "per-call"
+		if meta.ChannelType == channeltype.Cohere {
+			billingMode = "search-unit"
+		}
+	}
+	billingContent := fmt.Sprintf("rerank %s billing, base unit %.6f, group rate %.2f", billingMode, modelRatio, groupRatio)
+	if perCallBilling && meta.ChannelType == channeltype.Cohere && usage != nil && usage.BilledSearchUnits != nil && *usage.BilledSearchUnits > 0 {
+		billingContent += fmt.Sprintf(", measured search units %d", *usage.BilledSearchUnits)
 	}
 
 	if meta.TokenId > 0 && meta.UserId > 0 && meta.ChannelId > 0 {
@@ -368,18 +419,22 @@ func postConsumeRerankQuota(ctx context.Context,
 			CompletionTokens: completionTokens,
 			ModelName:        request.Model,
 			TokenName:        meta.TokenName,
-			Content:          fmt.Sprintf("rerank per-call billing, base unit %.2f, group rate %.2f", modelRatio, groupRatio),
+			Content:          billingContent,
 			IsStream:         false,
 			ElapsedTime:      helper.CalcElapsedTime(meta.StartTime),
 			RequestId:        requestId,
 			TraceId:          traceId,
 		}
-		billing.PostConsumeQuotaWithLog(ctx, meta.TokenId, quotaDelta, quota, logEntry)
+		if usage != nil {
+			logEntry.Metadata = billingEstimateMetadata(logEntry.Metadata, usage.BillingEstimateReason)
+		}
+		model.SetLogExternalUUIDs(logEntry, meta.UserUUID, meta.ChannelUUID, meta.TokenUUID)
+		billing.PostConsumeQuotaWithLog(ctx, meta.TokenId, quotaDelta, quota, logEntry, provLogID)
 	} else {
 		gmw.GetLogger(ctx).Error("meta information incomplete, cannot post consume rerank quota",
-			zap.Int("token_id", meta.TokenId),
-			zap.Int("user_id", meta.UserId),
-			zap.Int("channel_id", meta.ChannelId),
+			zap.Int("meta_token_id", meta.TokenId),
+			zap.Int("meta_user_id", meta.UserId),
+			zap.Int("meta_channel_id", meta.ChannelId),
 			zap.String("request_id", requestId),
 			zap.String("trace_id", traceId),
 		)
