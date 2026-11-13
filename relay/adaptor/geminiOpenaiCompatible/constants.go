@@ -344,20 +344,14 @@ var ModelRatios = map[string]adaptor.ModelConfig{
 			},
 		},
 	},
-	// GA alias for gemini-3-pro-image (same pricing as preview).
+	// GA model retains the preview's base text and image prices, but the
+	// 65K-context image endpoint does not offer caching or a 200K+ input tier.
+	// Sources: https://ai.google.dev/gemini-api/docs/models/gemini-3-pro-image
+	//          https://ai.google.dev/gemini-api/docs/pricing (verified 2026-11-01).
 	"gemini-3-pro-image": {
-		Ratio:            2.0 * ratio.MilliTokensUsd,
-		CompletionRatio:  12.0 / 2.0,
-		CachedInputRatio: 0.20 * ratio.MilliTokensUsd,
-		Image:            gemini3ProImageConfig(),
-		Tiers: []adaptor.ModelRatioTier{
-			{
-				Ratio:               4.0 * ratio.MilliTokensUsd,
-				CompletionRatio:     18.0 / 4.0,
-				CachedInputRatio:    0.40 * ratio.MilliTokensUsd,
-				InputTokenThreshold: 200001,
-			},
-		},
+		Ratio:           2.0 * ratio.MilliTokensUsd,
+		CompletionRatio: 12.0 / 2.0,
+		Image:           gemini3ProImageConfig(),
 	},
 
 	// Gemini 2.5 Pro & Computer Use Models
@@ -491,6 +485,11 @@ func GeminiToolingDefaults() adaptor.ChannelToolConfig {
 // GeminiToolingDefaultsForModel returns the tooling defaults for the given model,
 // selecting $14/1K queries for Gemini 3.x models and $35/1K queries for 2.5 and earlier.
 func GeminiToolingDefaultsForModel(model string) adaptor.ChannelToolConfig {
+	// The upstream offers search, but this gateway cannot send native search
+	// tools for Nano Banana yet. Expose no pricing that could imply admission.
+	if IsGeminiNanoBanana21Model(model) {
+		return adaptor.ChannelToolConfig{}
+	}
 	if GeminiVersionAtLeast(model, 3.0) {
 		return gemini3xToolingDefaults
 	}
@@ -509,18 +508,37 @@ var (
 	geminiResponseModalitiesCutoff = 2.5
 )
 
+// IsGeminiNanoBanana21Model matches this named upstream ID regardless of case.
+// The same predicate is shared by native tool admission, image discovery, and
+// Vertex global routing so a channel mapping cannot bypass model restrictions.
+func IsGeminiNanoBanana21Model(model string) bool {
+	return strings.EqualFold(model, GeminiNanoBanana21Model)
+}
+
 // GetModelModalities returns the modalities of the model.
 func GetModelModalities(model string) []string {
+	// The named Nano Banana model does not match the numeric Gemini version rule;
+	// omitting IMAGE would turn image requests into text-only generation.
+	if IsGeminiNanoBanana21Model(model) {
+		return []string{ModalityText, ModalityImage}
+	}
 	normalized := strings.ToLower(model)
 	if shouldOmitResponseModalities(normalized) {
 		return nil
 	}
 
-	if strings.Contains(normalized, "-image") {
+	if IsGeminiImageGenerationModel(normalized) {
 		return []string{ModalityText, ModalityImage}
 	}
 
 	return []string{ModalityText}
+}
+
+// IsGeminiImageGenerationModel checks both numeric Gemini image IDs and the
+// named Nano Banana family. Parameters: model is the upstream ID. Returns: whether
+// the model generates images and needs image-safe generation configuration.
+func IsGeminiImageGenerationModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "-image") || IsGeminiNanoBanana21Model(model)
 }
 
 // shouldOmitResponseModalities reports whether the request should skip responseModalities.

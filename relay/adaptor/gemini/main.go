@@ -1,8 +1,8 @@
 package gemini
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -35,178 +35,20 @@ var mimeTypeMap = map[string]string{
 	"text":        "text/plain",
 }
 
-// cleanJsonSchemaForGemini removes unsupported fields and converts types for Gemini API compatibility
-func cleanJsonSchemaForGemini(schema any) any {
-	switch v := schema.(type) {
-	case map[string]any:
-		cleaned := make(map[string]any)
-
-		// List of supported fields in Gemini (from official documentation)
-		supportedFields := map[string]bool{
-			"anyOf": true, "enum": true, "format": true, "items": true,
-			"maximum": true, "maxItems": true, "minimum": true, "minItems": true,
-			"nullable": true, "properties": true, "propertyOrdering": true,
-			"required": true, "type": true,
-		}
-
-		// Type mapping from lowercase to uppercase (Gemini requirement)
-		typeMapping := map[string]string{
-			"object":  "OBJECT",
-			"array":   "ARRAY",
-			"string":  "STRING",
-			"number":  "NUMBER",
-			"integer": "INTEGER",
-			"boolean": "BOOLEAN",
-			"null":    "NULL",
-		}
-
-		// Format mapping from OpenAI to Gemini supported formats
-		// Based on error message: only 'enum' and 'date-time' are supported for STRING type
-		formatMapping := map[string]string{
-			"date":      "date-time", // Convert unsupported "date" to "date-time"
-			"time":      "date-time", // Convert unsupported "time" to "date-time"
-			"date-time": "date-time", // Keep supported "date-time"
-			"duration":  "date-time", // Convert to supported format
-			"enum":      "enum",      // Keep supported "enum"
-		}
-
-		for key, value := range v {
-			// Skip unsupported fields like additionalProperties, description, strict
-			if !supportedFields[key] {
-				continue
-			}
-
-			switch key {
-			case "type":
-				// Convert type to uppercase if it's a string
-				if typeStr, ok := value.(string); ok {
-					if mappedType, exists := typeMapping[strings.ToLower(typeStr)]; exists {
-						cleaned[key] = mappedType
-					} else {
-						cleaned[key] = strings.ToUpper(typeStr)
-					}
-				} else {
-					cleaned[key] = value
-				}
-			case "format":
-				// Map format values to Gemini-supported formats
-				if formatStr, ok := value.(string); ok {
-					if mappedFormat, exists := formatMapping[formatStr]; exists {
-						cleaned[key] = mappedFormat
-					}
-					// Skip unsupported formats that have no mapping
-				}
-			case "properties":
-				// Handle properties object - recursively clean each property
-				if props, ok := value.(map[string]any); ok {
-					cleanedProps := make(map[string]any)
-					for propKey, propValue := range props {
-						cleanedProps[propKey] = cleanJsonSchemaForGemini(propValue)
-					}
-					cleaned[key] = cleanedProps
-				} else {
-					cleaned[key] = value
-				}
-			case "items":
-				// Handle array items schema - recursively clean
-				cleaned[key] = cleanJsonSchemaForGemini(value)
-			default:
-				// For other supported fields, recursively clean if they're objects/arrays
-				cleaned[key] = cleanJsonSchemaForGemini(value)
-			}
-		}
-		return cleaned
-	case []any:
-		// Clean arrays recursively
-		cleaned := make([]any, len(v))
-		for i, item := range v {
-			cleaned[i] = cleanJsonSchemaForGemini(item)
-		}
-		return cleaned
-	default:
-		// Return primitive values as-is
-		return v
-	}
-}
-
-// cleanFunctionParameters recursively removes additionalProperties and other unsupported fields from function parameters
-func cleanFunctionParameters(params any) any {
-	cleaned := cleanFunctionParametersInternal(params, true)
-
-	// Gemini function declarations require parameters.type to be OBJECT (uppercase).
-	// Force the top-level schema type to OBJECT to avoid Vertex 400 errors.
-	if cleanedMap, ok := cleaned.(map[string]any); ok {
-		cleanedMap["type"] = "OBJECT"
-		return cleanedMap
-	}
-
-	return cleaned
-}
-
-// cleanFunctionParametersInternal recursively removes additionalProperties and other unsupported fields from function parameters
-// isTopLevel indicates if we're at the top level where description and strict should be removed
-func cleanFunctionParametersInternal(params any, isTopLevel bool) any {
-	switch v := params.(type) {
-	case map[string]any:
-		cleaned := make(map[string]any)
-
-		// Format mapping from OpenAI to Gemini supported formats
-		// Based on error message: only 'enum' and 'date-time' are supported for STRING type
-		formatMapping := map[string]string{
-			"date":      "date-time", // Convert unsupported "date" to "date-time"
-			"time":      "date-time", // Convert unsupported "time" to "date-time"
-			"date-time": "date-time", // Keep supported "date-time"
-			"duration":  "date-time", // Convert to supported format
-			"enum":      "enum",      // Keep supported "enum"
-		}
-
-		for key, value := range v {
-			// Skip additionalProperties at all levels
-			if key == "additionalProperties" {
-				continue
-			}
-			// Remove $schema markers; Gemini rejects JSON Schema meta keys
-			if key == "$schema" {
-				continue
-			}
-			// Skip description and strict only at top level
-			if isTopLevel && (key == "description" || key == "strict") {
-				continue
-			}
-
-			// Handle format field - map to supported formats
-			if key == "format" {
-				if formatStr, ok := value.(string); ok {
-					if mappedFormat, exists := formatMapping[formatStr]; exists {
-						cleaned[key] = mappedFormat
-					}
-					// Skip unsupported formats that have no mapping
-				}
-				continue
-			}
-
-			// Recursively clean nested objects (not top level anymore)
-			cleaned[key] = cleanFunctionParametersInternal(value, false)
-		}
-		return cleaned
-	case []any:
-		// Clean arrays recursively
-		cleaned := make([]any, len(v))
-		for i, item := range v {
-			cleaned[i] = cleanFunctionParametersInternal(item, false)
-		}
-		return cleaned
-	default:
-		// Return primitive values as-is
-		return v
-	}
-}
-
 // ConvertRequest converts an OpenAI-compatible chat completion request to Gemini's native ChatRequest format.
 // It transforms messages, handles tool definitions, sets safety settings based on configuration,
 // and configures generation parameters like temperature, top_p, max_tokens, etc.
 // Safety settings are configured to the lowest possible thresholds by default.
 func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
+	converted, _ := convertRequest(context.Background(), textRequest, false)
+	return converted
+}
+
+// convertRequest builds a native request and optionally rejects invalid input images.
+// Parameters: ctx cancels remote image downloads; textRequest is the source request;
+// strictImages enables controlled image failures.
+// Returns: the converted request or a sanitized image validation error.
+func convertRequest(ctx context.Context, textRequest model.GeneralOpenAIRequest, strictImages bool) (*ChatRequest, error) {
 	geminiRequest := ChatRequest{
 		Contents: make([]ChatContent, 0, len(textRequest.Messages)),
 		SafetySettings: []ChatSafetySettings{
@@ -239,8 +81,14 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
 		},
 	}
 
+	if textRequest.MaxCompletionTokens != nil {
+		geminiRequest.GenerationConfig.MaxOutputTokens = *textRequest.MaxCompletionTokens
+	}
 	if geminiRequest.GenerationConfig.MaxOutputTokens == 0 {
 		geminiRequest.GenerationConfig.MaxOutputTokens = config.DefaultMaxToken
+	}
+	if err := configureNanoBananaThinking(&geminiRequest, textRequest); err != nil {
+		return nil, errors.Wrap(err, "validation failed: reasoning effort")
 	}
 	if textRequest.ResponseFormat != nil {
 		if mimeType, ok := mimeTypeMap[textRequest.ResponseFormat.Type]; ok {
@@ -265,7 +113,7 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
 	}
 
 	// remove temperature & top_p for Gemini image models; only enforce response modalities when allowed
-	if strings.Contains(strings.ToLower(textRequest.Model), "-image") {
+	if geminiOpenaiCompatible.IsGeminiImageGenerationModel(textRequest.Model) {
 		geminiRequest.GenerationConfig.Temperature = nil
 		geminiRequest.GenerationConfig.TopP = nil
 		if geminiRequest.GenerationConfig.ResponseModalities != nil {
@@ -358,9 +206,14 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
 	}
 
 	shouldAddDummyModelMessage := false
+	var additionalInlineBytes int64
 	for _, message := range textRequest.Messages {
-		// Start with initial content based on message string content
-		initialText := message.StringContent()
+		// Only prefill scalar content. Multipart text stays in its original
+		// position relative to media and must not be concatenated/duplicated.
+		initialText := ""
+		if message.IsStringContent() {
+			initialText = message.StringContent()
+		}
 		var parts []Part
 
 		// Add text content if it's not empty
@@ -396,7 +249,10 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
 		}
 
 		// Parse structured content and add additional parts
-		openaiContent := message.ParseContent()
+		openaiContent, err := message.ParseContentChecked()
+		if err != nil {
+			return nil, errors.Wrap(err, "validation failed: native Gemini content")
+		}
 		imageNum := 0
 		for _, part := range openaiContent {
 			if part.Type == model.ContentTypeText && part.Text != nil && *part.Text != "" {
@@ -411,13 +267,33 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
 				if imageNum > VisionMaxImageNum {
 					continue
 				}
-				mimeType, data, _ := image.GetImageFromUrl(part.ImageURL.Url)
+				mimeType, data, imageErr := image.GetImageFromUrlWithContext(ctx, part.ImageURL.Url)
+				if strictImages {
+					if imageErr != nil {
+						return nil, errors.New("validation failed: invalid or inaccessible input image")
+					}
+					var err error
+					mimeType, err = validateNativeImageData(mimeType, data)
+					if err != nil {
+						return nil, errors.Wrap(err, "validate native image input")
+					}
+				}
 				parts = append(parts, Part{
 					InlineData: &InlineData{
 						MimeType: mimeType,
 						Data:     data,
 					},
 				})
+			} else if part.Type == model.ContentTypeVideoURL || part.Type == model.ContentTypeFile || part.Type == model.ContentTypeInputAudio {
+				converted, size, err := convertNativeMediaPart(textRequest.Model, part)
+				if err != nil {
+					return nil, errors.Wrap(err, "validation failed: native Gemini media")
+				}
+				additionalInlineBytes += size
+				if additionalInlineBytes > nativeInlineMediaLimit {
+					return nil, errors.New("validation failed: aggregate inline video/audio/file input exceeds the relay limit")
+				}
+				parts = append(parts, converted)
 			}
 		}
 
@@ -476,65 +352,7 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *ChatRequest {
 		}
 	}
 
-	return &geminiRequest
-}
-
-func convertToolChoiceToConfig(toolChoice any) *ToolConfig {
-	switch choice := toolChoice.(type) {
-	case string:
-		switch strings.ToLower(strings.TrimSpace(choice)) {
-		case "none":
-			return &ToolConfig{FunctionCallingConfig: FunctionCallingConfig{Mode: "NONE"}}
-		default:
-			return nil
-		}
-	case map[string]any:
-		choiceType := strings.ToLower(strings.TrimSpace(fmt.Sprint(choice["type"])))
-		var allowed []string
-		switch choiceType {
-		case "function":
-			if fn, ok := choice["function"].(map[string]any); ok {
-				if name, ok := fn["name"].(string); ok && strings.TrimSpace(name) != "" {
-					allowed = append(allowed, strings.TrimSpace(name))
-				}
-			}
-		case "tool":
-			if name, ok := choice["name"].(string); ok && strings.TrimSpace(name) != "" {
-				allowed = append(allowed, strings.TrimSpace(name))
-			}
-		}
-		if len(allowed) > 0 {
-			return &ToolConfig{FunctionCallingConfig: FunctionCallingConfig{
-				Mode:                 "ANY",
-				AllowedFunctionNames: allowed,
-			}}
-		}
-	}
-	return nil
-}
-
-// ConvertEmbeddingRequest converts an OpenAI-compatible embedding request to Gemini's BatchEmbeddingRequest format.
-// Parameters: request is the OpenAI-compatible embeddings request.
-// Returns: the Gemini batch embedding request or an error when the input cannot be normalized into Gemini contents.
-func ConvertEmbeddingRequest(request model.GeneralOpenAIRequest) (*BatchEmbeddingRequest, error) {
-	contents, _, err := BuildEmbeddingContents(request.Input)
-	if err != nil {
-		return nil, errors.Wrap(err, "build gemini embedding contents")
-	}
-
-	requests := make([]EmbeddingRequest, len(contents))
-	model := fmt.Sprintf("models/%s", request.Model)
-
-	for i, content := range contents {
-		requests[i] = EmbeddingRequest{
-			Model:   model,
-			Content: content,
-		}
-	}
-
-	return &BatchEmbeddingRequest{
-		Requests: requests,
-	}, nil
+	return &geminiRequest, nil
 }
 
 // StreamHandler processes streaming responses from the Gemini API and converts them to OpenAI-compatible
@@ -602,36 +420,56 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 		var geminiResponse ChatResponse
 		err = json.Unmarshal([]byte(data), &geminiResponse)
 		if err != nil {
-			lg.Error("error unmarshalling stream response",
-				zap.Error(errors.Wrap(err, "unmarshal stream")))
-			continue
+			streamErr = errors.Wrap(err, "unmarshal stream")
+			break
 		}
-
-		// Capture the latest non-empty usageMetadata (cumulative totals, not deltas).
+		seen := make(map[int64]bool, len(geminiResponse.Candidates))
+		for _, candidate := range geminiResponse.Candidates {
+			if candidate.Index < 0 || int64(int(candidate.Index)) != candidate.Index || seen[candidate.Index] {
+				streamErr = errors.New("invalid or duplicate Gemini candidate index")
+				break
+			}
+			seen[candidate.Index] = true
+		}
+		if streamErr != nil {
+			break
+		}
+		if geminiHasUnrepresentedMedia(&geminiResponse) {
+			// A partial media projection cannot safely claim the entire
+			// aggregate IMAGE-token receipt was separately image-billed.
+			c.Set(ctxkey.GeminiOutputIncomplete, true)
+		}
 		if geminiResponse.UsageMetadata != nil && geminiResponse.UsageMetadata.TotalTokenCount > 0 {
 			usageMetadata = geminiResponse.UsageMetadata
 		}
-
-		chunkCounts := countGeminiOutputImages(&geminiResponse)
-		outputImageCount += chunkCounts.Total
-		inlineImageCount += chunkCounts.Inline
-		fileImageCount += chunkCounts.File
-
 		response := streamResponseGeminiChat2OpenAI(c, &geminiResponse)
 		if response == nil {
 			continue
 		}
-
-		responseText += response.Choices[0].Delta.StringContent()
-
-		err = openai_compatible.RenderStreamChunkWithBridge(c, response)
-		if err != nil {
-			lg.Error("error rendering stream",
-				zap.Error(errors.Wrap(err, "render stream")))
+		for _, choice := range response.Choices {
+			responseText += geminiStreamText(choice.Delta)
 		}
+		counts := countGeminiStreamImages(&geminiResponse)
+		err = openai_compatible.RenderStreamChunkWithBridge(c, response)
+		if rw := openai_compatible.StreamRewriterFromContext(c); rw != nil {
+			if reporter, ok := rw.(interface{ DeliveredImagesInLastChunk() int }); ok {
+				outputImageCount += reporter.DeliveredImagesInLastChunk()
+			} else if err == nil {
+				outputImageCount += counts.Total
+			}
+		} else if err == nil {
+			outputImageCount += counts.Total
+		}
+		if err != nil {
+			streamErr = errors.Wrap(err, "render stream")
+			break
+		}
+		inlineImageCount += counts.Inline
+		fileImageCount += counts.File
 	}
 	if streamErr != nil {
-		render.LogHeartbeatLineReaderError(c, lg, errors.Wrap(streamErr, "line reader stream"), hbr)
+		c.Set(ctxkey.GeminiOutputIncomplete, true)
+		render.LogHeartbeatLineReaderError(c, lg, errors.Wrap(streamErr, "gemini stream"), hbr)
 	}
 
 	if outputImageCount > 0 {
@@ -647,13 +485,21 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 
 	usage := geminiUsageMetadataToOpenAIUsage(usageMetadata)
 
-	openai_compatible.FinalizeStreamWithBridge(c, usage)
+	if streamErr == nil {
+		streamErr = openai_compatible.FinalizeStreamWithBridgeChecked(c, usage)
+		if streamErr != nil {
+			c.Set(ctxkey.GeminiOutputIncomplete, true)
+		}
+	}
 
 	err := resp.Body.Close()
 	if err != nil {
 		return openai.ErrorWrapper(errors.Wrap(err, "close_response_body_failed"), "close_response_body_failed", http.StatusInternalServerError), "", nil
 	}
 
+	if streamErr != nil {
+		return openai.ErrorWrapper(streamErr, "gemini_stream_failed", http.StatusBadGateway), responseText, usage
+	}
 	return nil, responseText, usage
 }
 
@@ -709,6 +555,9 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 		)
 	}
 
+	if geminiHasUnrepresentedMedia(&geminiResponse) {
+		c.Set(ctxkey.GeminiOutputIncomplete, true)
+	}
 	outputCounts := countGeminiOutputImages(&geminiResponse)
 	if outputCounts.Total > 0 {
 		recordGeminiOutputImageCount(c, outputCounts.Total)
@@ -750,6 +599,9 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 	c.Writer.Header().Set("Content-Type", "application/json")
 	c.Writer.WriteHeader(resp.StatusCode)
 	_, err = c.Writer.Write(jsonResponse)
+	if err != nil {
+		return openai.ErrorWrapper(errors.WithStack(err), "write_response_body_failed", http.StatusInternalServerError), &usage
+	}
 	return nil, &usage
 }
 
@@ -790,5 +642,8 @@ func EmbeddingHandler(c *gin.Context, resp *http.Response, promptTokens int) (*m
 	c.Writer.Header().Set("Content-Type", "application/json")
 	c.Writer.WriteHeader(resp.StatusCode)
 	_, err = c.Writer.Write(jsonResponse)
+	if err != nil {
+		return openai.ErrorWrapper(errors.WithStack(err), "write_response_body_failed", http.StatusInternalServerError), &fullTextResponse.Usage
+	}
 	return nil, &fullTextResponse.Usage
 }

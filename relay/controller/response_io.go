@@ -26,11 +26,38 @@ type responseCaptureWriter struct {
 	body        bytes.Buffer
 	status      int
 	wroteHeader bool
+	// header holds headers the upstream handler sets while it is captured.
+	// They describe the captured Chat body (its Content-Length, upstream
+	// Date/Server, ...), so they must not reach the client when the gateway
+	// renders a different Responses body instead.
+	header http.Header
 }
 
-// newResponseCaptureWriter creates a new responseCaptureWriter
+// newResponseCaptureWriter creates a capture writer over w whose headers are
+// kept apart from w until copyHeadersTo publishes them.
 func newResponseCaptureWriter(w gin.ResponseWriter) *responseCaptureWriter {
-	return &responseCaptureWriter{ResponseWriter: w}
+	return &responseCaptureWriter{ResponseWriter: w, header: make(http.Header)}
+}
+
+// Header returns the captured header map, never the client's.
+func (w *responseCaptureWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+// copyHeadersTo publishes the captured headers to dst for a response that is
+// written verbatim from the captured body. Framing headers are skipped: the
+// writer recomputes them for the bytes it actually sends.
+func (w *responseCaptureWriter) copyHeadersTo(dst http.Header) {
+	for key, values := range w.header {
+		switch http.CanonicalHeaderKey(key) {
+		case "Content-Length", "Transfer-Encoding", "Content-Encoding":
+			continue
+		}
+		dst[key] = append([]string(nil), values...)
+	}
 }
 
 // Write writes data to the captured body
@@ -139,6 +166,9 @@ func normalizeResponseAPIRawBody(rawBody []byte, request *openai.ResponseAPIRequ
 	if request == nil {
 		return nil, stats, false, errors.New("Response API billing validation requires a typed request")
 	}
+	if err := validateResponseToolSearchInput(request.Input); err != nil {
+		return nil, stats, false, err
+	}
 	if err := validateNativeResponseToolBilling(request.Tools); err != nil {
 		return nil, stats, false, err
 	}
@@ -168,10 +198,26 @@ func normalizeResponseAPIRawBody(rawBody []byte, request *openai.ResponseAPIRequ
 	if root == nil {
 		return nil, stats, false, errors.New("Response API request body must be a JSON object")
 	}
+	// Inspect the actual raw history too: a separately supplied typed request
+	// must not authorize a different catalog in passthrough input.
+	if rawInput, ok := root["input"]; ok {
+		items, err := openai.InspectResponseToolSearchInput(rawInput)
+		if err != nil {
+			return nil, stats, false, err
+		}
+		if err := validateResponseToolSearchItems(items); err != nil {
+			return nil, stats, false, err
+		}
+	}
 	// Never forward any spelling of the background flag (#483). Stripping here
 	// also forces a re-marshal, so exact duplicate keys in the raw body cannot
 	// survive on the unchanged-raw passthrough path below.
 	changed := openai.StripResponseBackgroundKeys(root)
+	guardChanged, guardErr := normalizeOpenAITerraStandardPricing(root, request.Model, channelType)
+	if guardErr != nil {
+		return nil, stats, false, errors.Wrap(guardErr, "validate native OpenAI Standard pricing")
+	}
+	changed = changed || guardChanged
 	for key := range root {
 		if nativeResponseRootDenied(key) || !nativeResponseRootAllowed(key) {
 			delete(root, key)
@@ -291,7 +337,11 @@ func normalizeResponseAPIRawBody(rawBody []byte, request *openai.ResponseAPIRequ
 		if err := json.Unmarshal(rawInput, &parsed); err == nil {
 			inputStats, inputChanged := openai.NormalizeResponseAPIInputContentTypes(&parsed)
 			dataURLStats, dataURLChanged := openai.NormalizeResponseAPIInputEmbeddedImageDataURLs(&parsed)
-			if inputChanged || dataURLChanged {
+			// Gateway Claude thinking envelopes are only replayable on Claude
+			// fallback routes; a native provider would reject them as invalid
+			// encrypted reasoning after a client switches channels mid-session.
+			envelopesStripped := openai.StripResponseGatewayClaudeReasoning(&parsed) > 0
+			if inputChanged || dataURLChanged || envelopesStripped {
 				stats.AssistantInputTextFixed += inputStats.AssistantInputTextFixed
 				stats.NonAssistantOutputTextFixed += inputStats.NonAssistantOutputTextFixed
 				stats.DataURLRedacted += dataURLStats.DataURLRedacted
@@ -417,6 +467,15 @@ func mergeResponseToolsPreservingUnknown(original json.RawMessage, sanitized []o
 		if err := json.Unmarshal(sanitizedBytes, &sanitizedObject); err != nil {
 			return nil, errors.Wrap(err, "unmarshal sanitized response tool")
 		}
+		if strings.EqualFold(strings.TrimSpace(sanitizedTool.Type), "namespace") {
+			if originalChildren, ok := rawObject["tools"]; ok {
+				children, err := mergeResponseToolsPreservingUnknown(originalChildren, sanitizedTool.Tools)
+				if err != nil {
+					return nil, errors.Wrap(err, "merge response namespace children")
+				}
+				sanitizedObject["tools"] = children
+			}
+		}
 		for _, key := range responseToolKnownJSONKeys {
 			delete(rawObject, key)
 		}
@@ -438,7 +497,7 @@ func mergeResponseToolsPreservingUnknown(original json.RawMessage, sanitized []o
 }
 
 var responseToolKnownJSONKeys = []string{
-	"type", "name", "description", "parameters", "function",
+	"type", "name", "description", "parameters", "function", "tools", "format", "strict", "defer_loading",
 	"search_context_size", "filters", "user_location",
 	"server_label", "server_url", "require_approval", "allowed_tools", "headers",
 }

@@ -23,18 +23,21 @@ type ResponseAPIUsage struct {
 	CacheWriteTokens    int                             `json:"cache_write_tokens,omitempty"`
 	CacheWrite5mTokens  int                             `json:"cache_write_5m_tokens,omitempty"`
 	CacheWrite1hTokens  int                             `json:"cache_write_1h_tokens,omitempty"`
+	CacheWrite12hTokens int                             `json:"cache_write_12h_tokens,omitempty"`
 }
 
 // ResponseAPIInputTokensDetails models the nested usage block returned by the OpenAI Response API.
 // The schema is not stable yet (especially for web-search fields), so we keep a map of additional
 // properties while still projecting the common fields into strong types.
 type ResponseAPIInputTokensDetails struct {
-	CachedTokens int `json:"cached_tokens,omitempty"`
-	AudioTokens  int `json:"audio_tokens,omitempty"`
-	TextTokens   int `json:"text_tokens,omitempty"`
-	ImageTokens  int `json:"image_tokens,omitempty"`
-	WebSearch    any `json:"web_search,omitempty"`
-	additional   map[string]any
+	CachedTokens            int                                 `json:"cached_tokens,omitempty"`
+	AudioTokens             int                                 `json:"audio_tokens,omitempty"`
+	TextTokens              int                                 `json:"text_tokens,omitempty"`
+	ImageTokens             int                                 `json:"image_tokens,omitempty"`
+	CacheWriteTokens        int                                 `json:"cache_write_tokens,omitempty"`
+	CacheWriteTokensDetails *model.UsageCacheWriteTokensDetails `json:"cache_write_tokens_details,omitempty"`
+	WebSearch               any                                 `json:"web_search,omitempty"`
+	additional              map[string]any
 }
 
 // ResponseAPIOutputTokensDetails models the completion-side usage details returned by the Response API.
@@ -48,6 +51,8 @@ type ResponseAPIOutputTokensDetails struct {
 	additional               map[string]any
 }
 
+// UnmarshalJSON decodes input token details, projecting the known counters and
+// keeping unknown members for a lossless re-encode. It returns a wrapped decode error.
 func (d *ResponseAPIInputTokensDetails) UnmarshalJSON(data []byte) error {
 	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -71,6 +76,15 @@ func (d *ResponseAPIInputTokensDetails) UnmarshalJSON(data []byte) error {
 			d.TextTokens = coerceNonNegativeInt(value)
 		case "image_tokens":
 			d.ImageTokens = coerceNonNegativeInt(value)
+		case "cache_write_tokens":
+			d.CacheWriteTokens = coerceNonNegativeInt(value)
+		case "cache_write_tokens_details":
+			if detail, ok := value.(map[string]any); ok {
+				d.CacheWriteTokensDetails = &model.UsageCacheWriteTokensDetails{
+					TTL30mTokens: coerceNonNegativeInt(detail["ttl_30m_tokens"]),
+					TTL12hTokens: coerceNonNegativeInt(detail["ttl_12h_tokens"]),
+				}
+			}
 		case "web_search":
 			d.WebSearch = value
 		default:
@@ -85,7 +99,7 @@ func (d *ResponseAPIInputTokensDetails) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MarshalJSON serializes input token details and always includes the required cached token count.
+// MarshalJSON serializes input token details and always includes the required cached and cache-write token counts.
 // It accepts the receiver as input details and returns JSON bytes or a serialization error.
 func (d ResponseAPIInputTokensDetails) MarshalJSON() ([]byte, error) {
 	raw := make(map[string]any, len(d.additional)+6)
@@ -102,6 +116,12 @@ func (d ResponseAPIInputTokensDetails) MarshalJSON() ([]byte, error) {
 	}
 	if d.WebSearch != nil {
 		raw["web_search"] = d.WebSearch
+	}
+	// cache_write_tokens is a required counter in current SDK typings, so it
+	// is always written (0 when the provider reported no cache writes).
+	raw["cache_write_tokens"] = d.CacheWriteTokens
+	if d.CacheWriteTokensDetails != nil {
+		raw["cache_write_tokens_details"] = d.CacheWriteTokensDetails
 	}
 
 	data, err := json.Marshal(raw)
@@ -122,6 +142,8 @@ func (d *ResponseAPIInputTokensDetails) WebSearchInvocationCount() int {
 	return extractWebSearchInvocationCount(d.WebSearch)
 }
 
+// UnmarshalJSON decodes output token details, projecting the known counters and
+// keeping unknown members for a lossless re-encode. It returns a wrapped decode error.
 func (d *ResponseAPIOutputTokensDetails) UnmarshalJSON(data []byte) error {
 	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -263,20 +285,26 @@ func extractWebSearchInvocationCount(raw any) int {
 	return 0
 }
 
+// toModel converts input token details to the canonical prompt details, or nil
+// for nil details.
 func (d *ResponseAPIInputTokensDetails) toModel() *model.UsagePromptTokensDetails {
 	if d == nil {
 		return nil
 	}
 
 	details := &model.UsagePromptTokensDetails{
-		CachedTokens: d.CachedTokens,
-		AudioTokens:  d.AudioTokens,
-		TextTokens:   d.TextTokens,
-		ImageTokens:  d.ImageTokens,
+		CachedTokens:            d.CachedTokens,
+		AudioTokens:             d.AudioTokens,
+		TextTokens:              d.TextTokens,
+		ImageTokens:             d.ImageTokens,
+		CacheWriteTokens:        d.CacheWriteTokens,
+		CacheWriteTokensDetails: d.CacheWriteTokensDetails,
 	}
 	return details
 }
 
+// toModel converts output token details to the canonical completion details,
+// or nil for nil details.
 func (d *ResponseAPIOutputTokensDetails) toModel() *model.UsageCompletionTokensDetails {
 	if d == nil {
 		return nil
@@ -292,20 +320,30 @@ func (d *ResponseAPIOutputTokensDetails) toModel() *model.UsageCompletionTokensD
 	}
 }
 
+// newResponseAPIInputTokensDetailsFromModel converts canonical prompt details to
+// Responses input token details without aliasing them, or returns nil for nil.
 func newResponseAPIInputTokensDetailsFromModel(details *model.UsagePromptTokensDetails) *ResponseAPIInputTokensDetails {
 	if details == nil {
 		return nil
 	}
 
 	converted := &ResponseAPIInputTokensDetails{
-		CachedTokens: details.CachedTokens,
-		AudioTokens:  details.AudioTokens,
-		TextTokens:   details.TextTokens,
-		ImageTokens:  details.ImageTokens,
+		CachedTokens:     details.CachedTokens,
+		AudioTokens:      details.AudioTokens,
+		TextTokens:       details.TextTokens,
+		ImageTokens:      details.ImageTokens,
+		CacheWriteTokens: details.CacheWriteTokens,
+	}
+	if details.CacheWriteTokensDetails != nil {
+		// Do not alias the mutable canonical usage object.
+		ttl := *details.CacheWriteTokensDetails
+		converted.CacheWriteTokensDetails = &ttl
 	}
 	return converted
 }
 
+// newResponseAPIOutputTokensDetailsFromModel converts canonical completion
+// details to Responses output token details, or returns nil for nil.
 func newResponseAPIOutputTokensDetailsFromModel(details *model.UsageCompletionTokensDetails) *ResponseAPIOutputTokensDetails {
 	if details == nil {
 		return nil
@@ -321,6 +359,8 @@ func newResponseAPIOutputTokensDetailsFromModel(details *model.UsageCompletionTo
 	}
 }
 
+// coerceNonNegativeInt reads a JSON-decoded counter as a non-negative int,
+// returning 0 for missing, negative or non-numeric values.
 func coerceNonNegativeInt(value any) int {
 	const maxInt = int(^uint(0) >> 1)
 
@@ -405,14 +445,17 @@ func (r *ResponseAPIUsage) ToModelUsage() *model.Usage {
 	}
 
 	usage := &model.Usage{
-		PromptTokens:       r.InputTokens,
-		CompletionTokens:   r.OutputTokens,
-		TotalTokens:        r.TotalTokens,
-		CacheWrite5mTokens: r.CacheWriteTokens + r.CacheWrite5mTokens,
-		CacheWrite1hTokens: r.CacheWrite1hTokens,
+		PromptTokens:        r.InputTokens,
+		CompletionTokens:    r.OutputTokens,
+		TotalTokens:         r.TotalTokens,
+		CacheWriteTokens:    r.CacheWriteTokens,
+		CacheWrite5mTokens:  r.CacheWrite5mTokens,
+		CacheWrite1hTokens:  r.CacheWrite1hTokens,
+		CacheWrite12hTokens: r.CacheWrite12hTokens,
 	}
 	usage.PromptTokensDetails = r.InputTokensDetails.toModel()
 	usage.CompletionTokensDetails = r.OutputTokensDetails.toModel()
+	usage.NormalizeCacheWriteTokens()
 	return usage
 }
 
@@ -422,14 +465,36 @@ func (r *ResponseAPIUsage) FromModelUsage(usage *model.Usage) *ResponseAPIUsage 
 		return nil
 	}
 
+	// The top-level counter is an aggregate. Use a saturating sum to
+	// preserve both write lifetimes without overflowing on malformed usage.
+	totalWrites := max(0, usage.CacheWrite5mTokens)
+	writes12h := max(0, usage.CacheWrite12hTokens)
+	if writes12h > int(^uint(0)>>1)-totalWrites {
+		totalWrites = int(^uint(0) >> 1)
+	} else {
+		totalWrites += writes12h
+	}
 	converted := &ResponseAPIUsage{
 		InputTokens:         usage.PromptTokens,
 		OutputTokens:        usage.CompletionTokens,
 		TotalTokens:         usage.TotalTokens,
 		InputTokensDetails:  newResponseAPIInputTokensDetailsFromModel(usage.PromptTokensDetails),
 		OutputTokensDetails: newResponseAPIOutputTokensDetailsFromModel(usage.CompletionTokensDetails),
-		CacheWriteTokens:    usage.CacheWrite5mTokens,
+		CacheWriteTokens:    totalWrites,
 		CacheWrite1hTokens:  usage.CacheWrite1hTokens,
+		CacheWrite12hTokens: usage.CacheWrite12hTokens,
+	}
+	if writes12h > 0 {
+		if converted.InputTokensDetails == nil {
+			converted.InputTokensDetails = &ResponseAPIInputTokensDetails{}
+		}
+		if converted.InputTokensDetails.CacheWriteTokensDetails == nil {
+			converted.InputTokensDetails.CacheWriteTokensDetails = &model.UsageCacheWriteTokensDetails{
+				TTL30mTokens: max(0, usage.CacheWrite5mTokens),
+				TTL12hTokens: writes12h,
+			}
+		}
+		converted.InputTokensDetails.CacheWriteTokens = max(converted.InputTokensDetails.CacheWriteTokens, totalWrites)
 	}
 
 	return converted

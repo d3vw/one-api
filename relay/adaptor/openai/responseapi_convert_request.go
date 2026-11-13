@@ -11,12 +11,29 @@ import (
 
 // ConvertResponseAPIToChatCompletionRequest converts a Response API request into a
 // ChatCompletion request for providers that do not support Response API natively.
-func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*model.GeneralOpenAIRequest, error) {
+// It builds the fallback tool catalog from request itself; see
+// ConvertResponseAPIToChatCompletionRequestWithCatalog for the parameters.
+func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest, nativeMedia ...bool) (*model.GeneralOpenAIRequest, error) {
+	return ConvertResponseAPIToChatCompletionRequestWithCatalog(request, nil, nativeMedia...)
+}
+
+// ConvertResponseAPIToChatCompletionRequestWithCatalog converts a Response API
+// request into a ChatCompletion request using a fallback tool catalog the
+// caller already built and validated from the same request, so the converter
+// and the response renderer share one identity map. Parameters: request is
+// the (hydrated) Responses request; catalog is BuildResponseFallbackToolCatalog
+// of request, or nil to build it here; nativeMedia marks native Google
+// channels. Returns the Chat request or a wrapped validation error.
+func ConvertResponseAPIToChatCompletionRequestWithCatalog(request *ResponseAPIRequest, catalog *ResponseFallbackToolCatalog, nativeMedia ...bool) (*model.GeneralOpenAIRequest, error) {
 	if request == nil {
 		return nil, errors.New("response api request is nil")
 	}
 	if err := ValidateResponseAPIFallbackInput(request.Input); err != nil {
 		return nil, errors.Wrap(err, "validate response fallback input")
+	}
+
+	if err := ValidateResponseAPIFallbackFidelity(request.Input, false, nativeMedia...); err != nil {
+		return nil, errors.Wrap(err, "validate response fallback fidelity")
 	}
 
 	if request.Prompt != nil {
@@ -31,6 +48,30 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 		request.ToolChoice = normalized
 	}
 
+	// Namespaces, custom tools, client tool search and loaded catalogs are
+	// flattened into one reversible tool list; history items that reference
+	// them are lowered onto that list before the Chat message loop below.
+	if catalog == nil {
+		built, err := BuildResponseFallbackToolCatalog(request)
+		if err != nil {
+			return nil, errors.Wrap(err, "build response fallback tool catalog")
+		}
+		catalog = built
+	}
+	input, effortOverride, err := lowerResponseFallbackToolItems(request.Input, catalog)
+	if err != nil {
+		return nil, errors.Wrap(err, "lower response fallback tool history")
+	}
+	reasoning := request.Reasoning
+	if effortOverride != "" {
+		updated := model.OpenAIResponseReasoning{}
+		if reasoning != nil {
+			updated = *reasoning
+		}
+		updated.Effort = &effortOverride
+		reasoning = &updated
+	}
+
 	chatReq := &model.GeneralOpenAIRequest{
 		Thinking:     request.Thinking,
 		OutputConfig: request.OutputConfig,
@@ -39,7 +80,7 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 		Store:        request.Store,
 		Metadata:     request.Metadata,
 		Stream:       request.Stream != nil && *request.Stream,
-		Reasoning:    request.Reasoning,
+		Reasoning:    reasoning,
 		ServiceTier:  request.ServiceTier,
 		Temperature:  request.Temperature,
 		TopP:         request.TopP,
@@ -57,14 +98,24 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 	if request.Text != nil && request.Text.Format != nil {
 		chatReq.ResponseFormat = &model.ResponseFormat{Type: request.Text.Format.Type}
 		if strings.EqualFold(request.Text.Format.Type, "json_schema") {
-			sanitized := sanitizeResponseAPIJSONSchema(request.Text.Format.Schema)
-			schemaMap, _ := sanitized.(map[string]any)
+			// Explicit strict opts into preserving the requested schema semantics.
+			// Omitted strict retains the established cross-provider sanitizer.
+			schema := any(request.Text.Format.Schema)
+			if request.Text.Format.Strict == nil {
+				schema = sanitizeResponseAPIJSONSchema(schema)
+			} else {
+				schema = cloneResponseAPIJSONValue(schema)
+			}
+			schemaMap, _ := schema.(map[string]any)
 			chatReq.ResponseFormat.JsonSchema = &model.JSONSchema{
 				Name:        request.Text.Format.Name,
 				Description: request.Text.Format.Description,
 				Schema:      schemaMap,
 			}
-			chatReq.ResponseFormat.JsonSchema.Strict = nil
+			if request.Text.Format.Strict != nil {
+				strict := *request.Text.Format.Strict
+				chatReq.ResponseFormat.JsonSchema.Strict = &strict
+			}
 		}
 	}
 
@@ -74,12 +125,7 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 		chatReq.Verbosity = request.Text.Verbosity
 	}
 
-	if len(request.Tools) > 0 {
-		chatReq.Tools = convertResponseAPITools(request.Tools)
-		if len(chatReq.Tools) == 0 {
-			chatReq.Tools = nil
-		}
-	}
+	chatReq.Tools = catalog.Tools()
 
 	if chatReq.ToolChoice != nil {
 		chatReq.ToolChoice = sanitizeToolChoiceAgainstTools(chatReq.ToolChoice, chatReq.Tools)
@@ -130,7 +176,11 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 	// assistant message; a reasoning item that trails its message is written back into that
 	// message directly. See the "reasoning" case for why both orders must work.
 	pendingReasoning := ""
-	for _, item := range request.Input {
+	// pendingClaudeBlocks mirrors pendingReasoning for gateway Claude thinking
+	// envelopes: verbatim blocks staged until their turn's assistant message
+	// exists. They only reach Claude; other upstreams have them stripped.
+	var pendingClaudeBlocks []model.ClaudeThinkingBlock
+	for _, item := range input {
 		currentToolCallMsgIdx := openToolCallMsgIdx
 		openToolCallMsgIdx = -1
 		switch v := item.(type) {
@@ -138,9 +188,14 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 			chatReq.Messages = append(chatReq.Messages, model.Message{Role: "user", Content: v})
 			clear(pendingToolCallIDs)
 			pendingReasoning = ""
+			pendingClaudeBlocks = nil
 		case map[string]any:
 			if typeVal, ok := v["type"].(string); ok {
 				switch strings.ToLower(typeVal) {
+				case "thinking":
+					// Signed/provider-bound thinking retains sidecar degradation.
+					openToolCallMsgIdx = currentToolCallMsgIdx
+					continue
 				case "reasoning":
 					// A reasoning item marks thinking *within* a turn, not a turn
 					// boundary, so it must not close an open assistant message. This
@@ -152,6 +207,17 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 					// and the tool messages answering it: the in-flight tool calls stay
 					// answerable across it.
 					openToolCallMsgIdx = currentToolCallMsgIdx
+
+					// A gateway envelope restores the exact Claude block. It joins the
+					// open assistant message of this turn, or waits for it, following
+					// the same placement rules as the plaintext reasoning below.
+					if block, ok := responseReasoningClaudeThinkingBlock(v); ok {
+						if currentToolCallMsgIdx >= 0 && chatReq.Messages[currentToolCallMsgIdx].Role == "assistant" {
+							attachClaudeThinkingBlocks(&chatReq.Messages[currentToolCallMsgIdx], []model.ClaudeThinkingBlock{block})
+						} else {
+							pendingClaudeBlocks = append(pendingClaudeBlocks, block)
+						}
+					}
 
 					reasoning := extractResponseAPIReasoningContent(v)
 					if reasoning == "" {
@@ -186,12 +252,7 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 				case "function_call":
 					fcID, _ := v["id"].(string)
 					callID, _ := v["call_id"].(string)
-					normalizedID := convertResponseAPIIDToToolCall(fcID, callID)
-					if normalizedID == "" && callID != "" {
-						normalizedID = callID
-					} else if normalizedID == "" && fcID != "" {
-						normalizedID = fcID
-					}
+					normalizedID := responseToolCallPairingID(fcID, callID)
 
 					name, _ := v["name"].(string)
 					arguments := stringifyFunctionCallArguments(v["arguments"])
@@ -252,6 +313,8 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 							chatReq.Messages[currentToolCallMsgIdx].ReasoningContent = &reasoning
 						}
 						pendingReasoning = ""
+						attachClaudeThinkingBlocks(&chatReq.Messages[currentToolCallMsgIdx], pendingClaudeBlocks)
+						pendingClaudeBlocks = nil
 						openToolCallMsgIdx = currentToolCallMsgIdx
 						continue
 					}
@@ -266,6 +329,8 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 						assistantMessage.ReasoningContent = &reasoning
 					}
 					pendingReasoning = ""
+					attachClaudeThinkingBlocks(&assistantMessage, pendingClaudeBlocks)
+					pendingClaudeBlocks = nil
 					chatReq.Messages = append(chatReq.Messages, assistantMessage)
 					openToolCallMsgIdx = len(chatReq.Messages) - 1
 					toolCallIDsMessageIdx = openToolCallMsgIdx
@@ -273,16 +338,18 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 				case "function_call_output":
 					fcID, _ := v["id"].(string)
 					callID, _ := v["call_id"].(string)
-					normalizedID := convertResponseAPIIDToToolCall(fcID, callID)
-					if normalizedID == "" && callID != "" {
-						normalizedID = callID
-					} else if normalizedID == "" && fcID != "" {
-						normalizedID = fcID
-					}
+					normalizedID := responseToolCallPairingID(fcID, callID)
 
-					output := stringifyFunctionCallOutput(v["output"])
-					if output == "" {
-						output = stringifyFunctionCallOutput(v["content"])
+					// Image-bearing outputs keep their images: the tool message holds
+					// the text and ToolResultParts the ordered parts (see
+					// attachToolResultMediaCarriers); other shapes stay stringified.
+					outputValue := responseToolOutputValue(v)
+					mediaParts, hasMedia := responseToolOutputMediaParts(outputValue)
+					var output string
+					if hasMedia {
+						output = responseToolOutputText(mediaParts)
+					} else {
+						output = stringifyFunctionCallOutput(outputValue)
 					}
 
 					role := "tool"
@@ -306,34 +373,65 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 						} else {
 							pendingToolCallIDs[normalizedID] = queue[1:]
 						}
-						chatReq.Messages = append(chatReq.Messages, model.Message{
+						toolMessage := model.Message{
 							Role:       role,
 							ToolCallId: queue[0],
 							Content:    output,
-						})
+						}
+						if hasMedia {
+							toolMessage.ToolResultParts = mediaParts
+						}
+						chatReq.Messages = append(chatReq.Messages, toolMessage)
 						continue
 					}
 
+					if output == "" {
+						// Claude rejects a message with no content blocks; keep the
+						// orphan output's position with an explicit empty marker.
+						output = responseEmptyToolOutputText
+					}
 					chatReq.Messages = append(chatReq.Messages, model.Message{
 						Role:    "user",
 						Content: output,
 					})
+					if hasMedia {
+						// User messages carry images natively, in their original order.
+						chatReq.Messages[len(chatReq.Messages)-1].Content = mediaParts
+					}
 					// The downgraded user message breaks adjacency, so any tool calls still
 					// awaiting a response can no longer be answered by a subsequent tool message.
 					clear(pendingToolCallIDs)
 					pendingReasoning = ""
+					pendingClaudeBlocks = nil
 					continue
 				}
 			}
-			msg, err := responseContentItemToMessage(v)
+			msg, err := responseContentItemToMessage(v, nativeMedia...)
 			if err != nil {
 				return nil, errors.Wrap(err, "convert response api content to chat message")
+			}
+			if msg.Role == "assistant" && len(pendingToolCallIDs) > 0 && currentToolCallMsgIdx >= 0 &&
+				chatReq.Messages[currentToolCallMsgIdx].Role == "assistant" {
+				// Streaming clients such as Codex record a turn's function_call items
+				// before its assistant text when the bridge flushes tool items first,
+				// so the text arrives between the calls and their outputs. It belongs
+				// to the same assistant turn; closing the turn here would orphan every
+				// following tool output.
+				mergeAssistantTurnText(&chatReq.Messages[currentToolCallMsgIdx], msg, &pendingReasoning)
+				attachClaudeThinkingBlocks(&chatReq.Messages[currentToolCallMsgIdx], pendingClaudeBlocks)
+				pendingClaudeBlocks = nil
+				openToolCallMsgIdx = currentToolCallMsgIdx
+				continue
 			}
 			if pendingReasoning != "" && msg.Role == "assistant" {
 				reasoning := pendingReasoning
 				msg.ReasoningContent = &reasoning
 			}
 			pendingReasoning = ""
+			if msg.Role == "assistant" {
+				attachClaudeThinkingBlocks(msg, pendingClaudeBlocks)
+			}
+			pendingClaudeBlocks = nil
 			chatReq.Messages = append(chatReq.Messages, *msg)
 			// A non-tool content message ends the current tool-call turn.
 			clear(pendingToolCallIDs)
@@ -349,6 +447,7 @@ func ConvertResponseAPIToChatCompletionRequest(request *ResponseAPIRequest) (*mo
 		}
 	}
 
+	chatReq.Messages = attachToolResultMediaCarriers(chatReq.Messages)
 	return chatReq, nil
 }
 
@@ -431,7 +530,8 @@ func extractResponseAPIReasoningContent(item map[string]any) string {
 	return ""
 }
 
-func responseContentItemToMessage(item map[string]any) (*model.Message, error) {
+// responseContentItemToMessage converts one supported Responses input item to a Chat message or returns an error.
+func responseContentItemToMessage(item map[string]any, nativeMedia ...bool) (*model.Message, error) {
 	role := normalizeResponseMessageRoleForChat(item["role"], "user")
 
 	var namePtr *string
@@ -447,6 +547,8 @@ func responseContentItemToMessage(item map[string]any) (*model.Message, error) {
 	message := &model.Message{Role: role, Name: namePtr}
 
 	switch content := contentVal.(type) {
+	case nil:
+		message.Content = ""
 	case string:
 		message.Content = content
 	case []any:
@@ -460,11 +562,21 @@ func responseContentItemToMessage(item map[string]any) (*model.Message, error) {
 			}
 			typeStr, _ := partMap["type"].(string)
 			switch typeStr {
-			case "input_text", "output_text":
+			case "", "text", "input_text", "output_text":
 				if text, ok := partMap["text"].(string); ok {
 					parts = append(parts, model.MessageContent{Type: model.ContentTypeText, Text: &text})
 					textSections = append(textSections, text)
 				}
+			case "input_file", "input_video", "video_url":
+				if len(nativeMedia) == 0 || !nativeMedia[0] {
+					return nil, errors.WithStack(ErrResponseFallbackNotRepresentable)
+				}
+				media, err := (model.Message{Content: []any{partMap}}).ParseContentChecked()
+				if err != nil {
+					return nil, errors.Wrap(err, "validation failed: response media")
+				}
+				parts = append(parts, media...)
+				hasNonText = true
 			case "input_image":
 				if url, ok := partMap["image_url"].(string); ok && url != "" {
 					image := &model.ImageURL{Url: url}
@@ -487,6 +599,10 @@ func responseContentItemToMessage(item map[string]any) (*model.Message, error) {
 						hasNonText = true
 					}
 				}
+			case "refusal":
+				refusal, _ := partMap["refusal"].(string)
+				parts = append(parts, model.MessageContent{Type: model.ContentTypeText, Text: &refusal})
+				textSections = append(textSections, refusal)
 			case "input_audio":
 				if inputAudio, ok := partMap["input_audio"].(map[string]any); ok {
 					data, _ := inputAudio["data"].(string)

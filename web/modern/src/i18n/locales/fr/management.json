@@ -292,9 +292,14 @@
         }
       },
       "groups": {
-        "add_placeholder": "Ajouter un groupe personnalisé...",
-        "help": "Restreindre l'accès à des groupes d'utilisateurs spécifiques. Vide signifie que tous les utilisateurs peuvent y accéder. Le groupe par défaut est toujours conservé.",
-        "label": "Groupes *"
+        "add_placeholder": "Rechercher ou sélectionner des groupes...",
+        "help": "Groupes d'utilisateurs autorisés à utiliser ce canal. Seuls les groupes configurés dans Paramètres → Opération → Groupes et ratios peuvent être sélectionnés. Les utilisateurs normaux appartiennent au groupe \"default\". Au moins un groupe est requis.",
+        "label": "Groupes *",
+        "load_failed": "Impossible de charger les groupes configurés : aucun groupe ne peut être ajouté pour le moment. Les groupes déjà sélectionnés sont conservés.",
+        "load_failed_empty": "Aucun groupe disponible : la liste n'a pas pu être chargée",
+        "loading": "Chargement des groupes...",
+        "no_match": "Aucun groupe correspondant",
+        "remove": "Retirer le groupe {{group}}"
       },
       "hidden_models": {
         "custom_placeholder": "Ajouter un modèle masqué...",
@@ -591,7 +596,11 @@
       "test_success": "Test du canal réussi.",
       "testing_model_failed_message": "Impossible de mettre à jour le modèle de test",
       "testing_model_failed_title": "Échec de l'enregistrement",
-      "testing_model_saved": "Modèle de test enregistré."
+      "testing_model_normalized_message": "Le serveur n'a pas pu conserver ce modèle de test pour ce canal ; il utilise désormais la valeur enregistrée affichée.",
+      "testing_model_normalized_title": "Modèle de test réinitialisé",
+      "testing_model_saved": "Modèle de test enregistré.",
+      "testing_model_unverified_message": "L'enregistrement a été accepté, mais le serveur n'a pas indiqué le modèle de test stocké. Actualisez la page pour le vérifier.",
+      "testing_model_unverified_title": "Modèle de test non confirmé"
     },
     "response": {
       "not_tested": "Non testé",
@@ -611,7 +620,8 @@
       "auto": "LE MOINS CHER",
       "help": "Choisit le modèle utilisé pour contrôler l'état de ce canal.\n\nCHEAPEST — utilise automatiquement le modèle le moins cher servi via une API de chat (chat completions, response API, Claude messages ou Gemini chat).\n\nSKIP — exclut totalement ce canal des contrôles. Il n'est jamais sondé ni désactivé automatiquement.\n\nSeuls les modèles au format chat sont testables. Les modèles d'embeddings, de reranking, de modération, de complétion et multimédias sont exclus, de même que ceux dont le format d'API est inconnu — sélectionnez-en un ici pour le tester malgré tout.",
       "help_label": "Comment le modèle de test est choisi",
-      "skip": "SKIP (jamais testé)"
+      "skip": "SKIP (jamais testé)",
+      "unlisted_selection": "{{model}} (actuel)"
     },
     "title": "Canaux",
     "toolbar": {
@@ -988,6 +998,9 @@
         "group": {
           "help": "Le groupe d'utilisateurs contrôle l'accès et la visibilité des modèles/canaux.",
           "label": "Groupe *",
+          "load_failed": "Impossible de charger les groupes configurés : le groupe ne peut pas être modifié pour le moment. Le groupe actuel est conservé.",
+          "load_failed_empty": "Aucun autre groupe disponible : la liste n'a pas pu être chargée",
+          "loading": "Chargement des groupes...",
           "placeholder": "Sélectionnez un groupe"
         },
         "mcp_tool_blacklist": {

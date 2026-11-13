@@ -1514,12 +1514,12 @@ func GetModelsDisplay(c *gin.Context) {
 				} else if cfg.Audio == nil && cfg.Ratio != 0 {
 					audioPricing = buildLegacyAudioTariffDisplay(audioPricing, cfg.Ratio)
 				}
-				if converted.PerCall != nil || converted.PerPage != nil || (converted.Audio != nil && converted.Audio.HasData()) || cfg.Ratio != 0 {
-					// Explicit local native tariffs do not inherit provider date
-					// schedules in the billing resolvers. Do not advertise them.
-					if perCallPricing != nil || perPagePricing != nil || audioPricing != nil {
-						timeWindows, activeTimeWindow = nil, ""
-					}
+				dropInheritedSchedule, cachedInputPrice = applyLocalTokenDisplayOverride(
+					*cfg, converted, inputPrice, cachedInputPrice,
+					perCallPricing != nil || perPagePricing != nil || audioPricing != nil,
+					videoPricing != nil || imagePricing != nil || embeddingPricing != nil, convertRatioToPrice)
+				if dropInheritedSchedule {
+					timeWindows, activeTimeWindow = nil, ""
 				}
 				if len(cfg.TimeWindows) > 0 {
 					timeWindows, activeTimeWindow = buildTimeWindowDisplays(convertLocalDisplayTimeWindows(cfg.TimeWindows), inputPrice, baseCompletionRatio, displayNow, convertRatioToPrice)
@@ -2050,6 +2050,7 @@ func intersectTokenModelIDs(modelsString string, abilities []dto.EnabledAbility)
 
 // GetAvailableModelsByToken reports the models allowed for the current API token when explicitly restricted.
 func GetAvailableModelsByToken(c *gin.Context) {
+	lg := gmw.GetLogger(c)
 	// Get token information to determine status
 	tokenID := c.GetInt(ctxkey.TokenId)
 	userID := c.GetInt(ctxkey.Id)
@@ -2078,6 +2079,7 @@ func GetAvailableModelsByToken(c *gin.Context) {
 		if modelsString != "" {
 			ctx, userGroup, err := getRequestUserGroup(c)
 			if err != nil {
+				lg.Warn("failed to load user group for available models", zap.Int("user_id", userID), zap.String("error", err.Error()))
 				c.JSON(http.StatusBadRequest, gin.H{
 					"success": false,
 					"message": err.Error(),

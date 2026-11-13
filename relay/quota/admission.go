@@ -34,14 +34,14 @@ func EstimateTierAdmission(input ComputeInput, maxOutputTokens int, bufferTokens
 	}
 	if maxOutputTokens == 0 {
 		full, _ := pricing.ResolveModelConfig(input.ModelName, input.ChannelModelConfigs, input.PricingAdaptor, input.RequestTime)
-		maxOutputTokens = int(full.MaxOutputTokens)
-		if maxOutputTokens <= 0 {
-			maxOutputTokens = int(full.MaxTokens)
-		}
-		if maxOutputTokens <= 0 {
-			provider, _ := pricing.ResolveModelConfig(input.ModelName, nil, input.PricingAdaptor, input.RequestTime)
-			maxOutputTokens = int(provider.MaxOutputTokens)
-		}
+		provider, _ := pricing.ResolveModelConfig(input.ModelName, nil, input.PricingAdaptor, input.RequestTime)
+		// Channel MaxTokens may be a pricing/default estimate, not an enforced
+		// upstream limit. A request without max_output_tokens is forwarded
+		// unchanged, so its hold must at least cover the published provider
+		// output bound as well as any local override. Do not silently price
+		// provider-unbounded generation at a smaller channel estimate.
+		maxOutputTokens = max(int(full.MaxOutputTokens), int(full.MaxTokens),
+			int(provider.MaxOutputTokens), int(provider.MaxTokens))
 		if maxOutputTokens <= 0 {
 			return 0, true, errors.New("tiered request has no bounded output limit")
 		}
@@ -91,7 +91,19 @@ func EstimateTierAdmission(input ComputeInput, maxOutputTokens int, bufferTokens
 				return 0, true, errors.New("invalid tier admission ratio")
 			}
 		}
-		cost := float64(prompt)*inputRate + float64(output)*completion + float64(bufferTokens)*normal
+		audioCost := 0.0
+		if input.Usage.NativeGoogleAudio != nil {
+			full := *input.Usage
+			audio := *input.Usage.NativeGoogleAudio
+			audio.CachedTokens, audio.CachedKnown = 0, true
+			full.NativeGoogleAudio = &audio
+			var unpriced bool
+			audioCost, unpriced = nativeGoogleAudioSurcharge(&full, cfg, inputRate, inputRate, 0)
+			if unpriced {
+				return 0, true, errors.New("invalid native audio admission receipt")
+			}
+		}
+		cost := float64(prompt)*inputRate + audioCost + float64(output)*completion + float64(bufferTokens)*normal
 		if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 || math.Ceil(cost) >= float64(math.MaxInt64) {
 			return 0, true, errors.New("tier admission quote exceeds integer range")
 		}

@@ -29,6 +29,7 @@ import (
 	"github.com/Laisky/one-api/relay/pricing"
 	quotautil "github.com/Laisky/one-api/relay/quota"
 	"github.com/Laisky/one-api/relay/relaymode"
+	"github.com/Laisky/one-api/relay/tooling"
 )
 
 func getAndValidateTextRequest(c *gin.Context, relayMode int) (*relaymodel.GeneralOpenAIRequest, error) {
@@ -133,6 +134,9 @@ func estimatePromptUsage(c *gin.Context, meta *meta.Meta, textRequest *relaymode
 		return estimateEmbeddingPromptUsage(c, meta, textRequest)
 	}
 
+	if usage, handled, failure := estimateNativeGooglePromptUsage(c, meta, textRequest); handled {
+		return usage, failure
+	}
 	promptTokens := getPromptTokens(gmw.Ctx(c), textRequest, meta.Mode)
 	return &relaymodel.Usage{
 		PromptTokens: promptTokens,
@@ -251,7 +255,15 @@ func estimatePreConsumedQuota(
 			}
 		}
 	}
-	return getPreConsumedQuota(textRequest, promptTokens, modelRatio*groupRatio, completionRatio)
+	quote := getPreConsumedQuota(textRequest, promptTokens, modelRatio*groupRatio, completionRatio)
+	if !isNativeGoogleChannel(meta) {
+		return quote
+	}
+	return withMediaPromptQuota(quote, quotautil.ComputeInput{
+		Usage: promptUsage, ModelName: textRequest.Model, ModelRatio: modelRatio,
+		ChannelModelRatio: channelModelRatio, GroupRatio: groupRatio, ChannelModelConfigs: channelModelConfigs,
+		ChannelCompletionRatio: channelCompletionRatio, PricingAdaptor: resolvePricingAdaptor(meta), RequestTime: meta.StartTime,
+	})
 }
 
 // preConsumeQuota reserves quota before the upstream request is sent. It returns
@@ -273,6 +285,12 @@ func preConsumeQuota(
 		return preConsumeJinaQuota(c, meta)
 	}
 	quote := estimatePreConsumedQuota(textRequest, promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta, tierAdmissionPreparedPayload(c, textRequest))
+	if quote >= 0 {
+		quote = saturatingQuotaAdd(quote, tooling.ConservativeDeepSeekToolQuota(c))
+		// Server tools the Responses fallback forwards (Claude web search)
+		// reserve their bounded paid allowance alongside the token quote.
+		quote = saturatingQuotaAdd(quote, c.GetInt64(ctxkey.ResponseFallbackToolAllowanceQuota))
+	}
 	return reservePaidRequestQuota(c, meta, quote, "chat_preconsume")
 }
 

@@ -58,6 +58,30 @@ type Message struct {
 	// -------------------------------------
 	Thinking  *string `json:"thinking,omitempty"`
 	Signature *string `json:"signature,omitempty"`
+
+	// -------------------------------------
+	// Gateway-internal tool result media (never serialized)
+	// -------------------------------------
+	// ToolResultParts carries the ordered text and image parts of a tool
+	// result whose Content holds only its text. Chat upstreams keep receiving
+	// that text-only tool message (plus a ToolResultMediaCarrier message);
+	// converters that can place images inside a tool result, such as Claude
+	// tool_result blocks, rebuild the result from these parts instead.
+	ToolResultParts []MessageContent `json:"-"`
+	// ToolResultMediaCarrier marks a synthetic user message that only
+	// re-delivers the images held in the ToolResultParts of the directly
+	// preceding run of tool messages. Converters that consume ToolResultParts
+	// skip it; every other path forwards it as an ordinary user message.
+	ToolResultMediaCarrier bool `json:"-"`
+	// ClaudeThinkingBlocks carries Claude thinking/redacted_thinking blocks
+	// verbatim (text, signature or redacted data, and position) between the
+	// Claude adaptor and the Responses API bridge. It is populated only for
+	// Responses fallback requests and is stripped before any non-Claude upstream.
+	ClaudeThinkingBlocks []ClaudeThinkingBlock `json:"oneapi_claude_thinking_blocks,omitempty"`
+	// WebSearchCalls is a gateway response extension carrying provider-executed
+	// web searches (Claude server_tool_use web_search) observed on a converted
+	// upstream, so the Responses fallback can render web_search_call items.
+	WebSearchCalls []WebSearchCall `json:"web_search_calls,omitempty"`
 }
 
 type AnnotationItem struct {
@@ -183,6 +207,10 @@ func (m Message) ParseContent() []MessageContent {
 			if !ok {
 				continue
 			}
+			if media, recognized, err := decodeMediaPart(contentMap); recognized && err == nil {
+				contentList = append(contentList, media)
+				continue
+			}
 			typeStr, _ := contentMap["type"].(string)
 			switch strings.ToLower(typeStr) {
 			case strings.ToLower(ContentTypeText):
@@ -225,11 +253,19 @@ func (m Message) ParseContent() []MessageContent {
 				}
 			case ContentTypeInputAudio:
 				if subObj, ok := contentMap["input_audio"].(map[string]any); ok {
+					// Client-supplied audio fields can be absent or have the wrong
+					// type. Skip malformed parts instead of panicking before the
+					// provider's request validator can return a controlled error.
+					data, hasData := subObj["data"].(string)
+					format, hasFormat := subObj["format"].(string)
+					if !hasData || !hasFormat {
+						continue
+					}
 					contentList = append(contentList, MessageContent{
 						Type: ContentTypeInputAudio,
 						InputAudio: &InputAudio{
-							Data:   subObj["data"].(string),
-							Format: subObj["format"].(string),
+							Data:   data,
+							Format: format,
 						},
 					})
 				}
@@ -282,11 +318,14 @@ type ImageURL struct {
 }
 
 type MessageContent struct {
-	// Type identifies the content part, such as text, image_url, file, or input_audio.
+	// Type identifies text, image_url, video_url, file, or input_audio.
 	Type       string      `json:"type,omitempty"`
 	Text       *string     `json:"text,omitempty"`
 	ImageURL   *ImageURL   `json:"image_url,omitempty"`
 	InputAudio *InputAudio `json:"input_audio,omitempty"`
+	VideoURL   *VideoURL   `json:"video_url,omitempty"`
+	FileURL    string      `json:"file_url,omitempty"`
+	MIMEType   string      `json:"mime_type,omitempty"`
 	FileID     string      `json:"file_id,omitempty"`
 	FileData   string      `json:"file_data,omitempty"`
 	Filename   string      `json:"filename,omitempty"`

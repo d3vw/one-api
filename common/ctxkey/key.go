@@ -95,6 +95,9 @@ const (
 	// Read in: response handlers that need to inspect the converted structure.
 	ImageRequest = "image_request"
 
+	// ClaudeGeminiImageReceipt carries private Gemini image delivery accounting.
+	ClaudeGeminiImageReceipt = "claude_gemini_image_receipt"
+
 	// OutputImageCount stores the number of output images observed in upstream responses.
 	// Set by: adaptors that parse image outputs (e.g., Gemini inlineData).
 	// Read in: controllers to apply per-image billing for image-capable models.
@@ -130,6 +133,17 @@ const (
 	// admitted for the current Claude Messages attempt. Set by Claude tool admission and added
 	// to the attempt's reservation so a missing upstream tool receipt is never read as free.
 	ClaudeToolAllowanceQuota = "claude_tool_allowance_quota"
+	// DeepSeekConservativeToolAllowance stores the admitted paid Search/Fetch
+	// attempt floors and per-call prices for the current, retry-isolated attempt.
+	DeepSeekConservativeToolAllowance = "deepseek_conservative_tool_allowance"
+	// ResponseFallbackToolAllowanceQuota stores the paid server-tool allowance (int64 quota)
+	// that the Responses fallback forwards to a converted upstream (Claude web search).
+	// Set per attempt by relayResponseAPIThroughChat and added to its Chat reservation.
+	ResponseFallbackToolAllowanceQuota = "response_fallback_tool_allowance_quota"
+	// ClaudeConvertedWebSearchTool stores the *anthropic.Tool web search declaration the
+	// Responses fallback asks the Claude request converter to append for this attempt.
+	// A nil value means converted requests carry no server-side web search.
+	ClaudeConvertedWebSearchTool = "claude_converted_web_search_tool"
 
 	// Group is the user group resolved for the current user (affects routing & ratios).
 	// Set in: middleware/distributor (via model.CacheGetUserGroup).
@@ -293,6 +307,21 @@ const (
 	// Read in: controller/claude_messages to return converted responses.
 	ConvertedResponse = "converted_response"
 
+	// ConvertedResponseUsage holds the authoritative *relay/model.Usage, in
+	// OpenAI semantics (prompt includes cache reads and writes), that a
+	// converting adaptor measured for the Claude Messages response it stored in
+	// ConvertedResponse. The converted body presents Anthropic semantics
+	// (input_tokens excludes cache buckets), so billing must not re-derive usage
+	// from it. Server-only; never derived from client input.
+	// Set in: openai_compatible.ConvertOpenAIResponseToClaudeResponse, the openai
+	// adaptor's non-stream Claude conversion, and the gemini adaptor's Claude
+	// conversion (nil when the upstream reported no counters).
+	// Cleared in: controller RelayClaudeMessagesHelper at the start of every
+	// attempt, with the other per-attempt Claude delivery receipts.
+	// Read in: controller/claude_messages to settle converted responses; absent
+	// or nil falls back to parsing the converted body.
+	ConvertedResponseUsage = "converted_response_usage"
+
 	// ResponseAPIUpstreamID carries the raw upstream Responses id (resp_...) observed
 	// when a Chat Completions or Claude Messages request was served by a
 	// Responses-format upstream. It is set by the openai Chat/Claude<-Responses render
@@ -328,6 +357,11 @@ const (
 	// downstream converters can hydrate metadata when rewriting responses.
 	ResponseAPIRequestOriginal = "response_api_request_original"
 
+	// ResponseFallbackToolCatalog stores the *openai.ResponseFallbackToolCatalog that
+	// admission built from the hydrated Responses request, so conversion and output
+	// rendering share one validated tool identity map instead of rebuilding it.
+	ResponseFallbackToolCatalog = "response_fallback_tool_catalog"
+
 	// ResponseStreamRewriteHandler stores a streaming rewrite adapter that can transform
 	// upstream chat completion SSE chunks into another streaming format (e.g., Response API)
 	// before flushing them to the client.
@@ -362,6 +396,9 @@ const (
 	// to apply conservative no-underbilling policy on ambiguous failures by avoiding
 	// automatic pre-consume refunds once forwarding has started.
 	UpstreamRequestPossiblyForwarded = "upstream_request_possibly_forwarded"
+
+	// GeminiOutputIncomplete means not all upstream image output was represented downstream.
+	GeminiOutputIncomplete = "gemini_output_incomplete"
 
 	// APIFormat is the detected API format of the request (OpenAI, Claude, Response API).
 	// Set in: middleware/api_format_detect.

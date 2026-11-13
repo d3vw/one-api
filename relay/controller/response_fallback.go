@@ -38,11 +38,13 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 
 	// Bound input before the pending snapshot and again after hydration, even
 	// when persistence is disabled, before any fallback normalization/conversion.
-	hydrated, stateErr := prepareResponseFallbackInput(ctx, c, meta, responseAPIRequest)
+	hydrated, toolCatalog, stateErr := prepareResponseFallbackInput(ctx, c, meta, responseAPIRequest)
 	if stateErr != nil {
 		return stateErr
 	}
 	responseAPIRequest = hydrated
+	// Conversion and both renderers share the catalog admission validated.
+	c.Set(ctxkey.ResponseFallbackToolCatalog, toolCatalog)
 
 	inputStats, inputChanged := openai.NormalizeResponseAPIInputContentTypes(&responseAPIRequest.Input)
 	dataURLStats, dataURLChanged := openai.NormalizeResponseAPIInputEmbeddedImageDataURLs(&responseAPIRequest.Input)
@@ -55,7 +57,7 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		)
 	}
 
-	chatRequest, err := openai.ConvertResponseAPIToChatCompletionRequest(responseAPIRequest)
+	chatRequest, err := openai.ConvertResponseAPIToChatCompletionRequestWithCatalog(responseAPIRequest, toolCatalog, isNativeGoogleChannel(meta))
 	if err != nil {
 		if errors.Is(err, openai.ErrResponseBackgroundUnsupported) {
 			return openai.ErrorWrapper(err, "background_not_supported", http.StatusBadRequest)
@@ -84,6 +86,9 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 	if shouldRouteResponseFallbackThroughDeepSeek(meta) {
 		meta.APIType = apitype.DeepSeek
 	}
+	// Gateway Claude thinking blocks reach only the Claude converter; strip them
+	// once the upstream is final so no other Chat upstream receives them.
+	applyClaudeThinkingReplayPolicy(c, meta, responseAPIRequest.Input, chatRequest)
 	applyThinkingQueryToChatRequest(c, chatRequest, meta)
 	meta.RequestURLPath = "/v1/chat/completions"
 	meta.ResponseAPIFallback = true
@@ -92,6 +97,9 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		c.Request.URL.RawPath = "/v1/chat/completions"
 	}
 	metalib.Set2Context(c, meta)
+	if tariffErr := validateNativeNanoImageTariff(c, meta); tariffErr != nil {
+		return tariffErr
+	}
 
 	var channelRecord *model.Channel
 	if channelModel, ok := c.Get(ctxkey.ChannelModel); ok {
@@ -152,10 +160,28 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 	}
 
 	if err := tooling.ValidateResponseBuiltinToolsWithExclusions(responseAPIRequest, meta, channelRecord, requestAdaptor, mcpToolNames); err != nil {
-		return openai.ErrorWrapper(err, "tool_not_allowed", http.StatusBadRequest)
+		return openai.ErrorWrapper(err, builtinToolAdmissionErrorCode(err), http.StatusBadRequest)
+	}
+	// The original Responses declarations may be priced even if their Chat
+	// conversion omits hosted tool types.
+	responseToolRequests := tooling.CollectResponseBuiltins(responseAPIRequest)
+	for name := range mcpToolNames {
+		delete(responseToolRequests, name)
+	}
+	if len(responseToolRequests) > 0 {
+		quotes, quoteErr := tooling.BuiltinToolQuotes(gmw.Ctx(c), responseAPIRequest.Model, meta, channelRecord, requestAdaptor, responseToolRequests)
+		if quoteErr != nil {
+			return openai.ErrorWrapper(quoteErr, builtinToolAdmissionErrorCode(quoteErr), http.StatusBadRequest)
+		}
+		tooling.RecordConservativeDeepSeekTools(c, meta, quotes, nil)
 	}
 	if err := tooling.ValidateChatBuiltinTools(c, chatRequest, meta, channelRecord, requestAdaptor); err != nil {
-		return openai.ErrorWrapper(err, "tool_not_allowed", http.StatusBadRequest)
+		return openai.ErrorWrapper(err, builtinToolAdmissionErrorCode(err), http.StatusBadRequest)
+	}
+	// Forward the admitted hosted web search as a Claude server tool where the
+	// platform runs and meters it; its allowance joins the reservation below.
+	if searchErr := planResponseFallbackClaudeWebSearch(c, meta, channelRecord, requestAdaptor, responseAPIRequest, chatRequest, registry != nil, mcpToolNames); searchErr != nil {
+		return searchErr
 	}
 
 	channelModelRatio, channelCompletionRatio := getChannelRatios(c)
@@ -176,7 +202,7 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 	}
 	promptTokens := promptUsage.PromptTokens
 	meta.PromptTokens = promptTokens
-	preConsumedQuota, bizErr := preConsumeQuota(c, chatRequest, promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta)
+	preConsumedQuota, bizErr := preConsumeQuota(c, preparedChatQuotaRequest(c, chatRequest), promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta)
 	if bizErr != nil {
 		lg.Warn("preConsumeQuota failed",
 			zap.Error(bizErr.RawError),
@@ -206,6 +232,9 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		defer cancelUpstream()
 
 	}
+	// After the reservation: the hold keeps its current basis and only the
+	// upstream request gains the model's maximum output.
+	applyResponseFallbackClaudeMaxOutput(c, meta, responseAPIRequest, chatRequest, channelModelConfigs, pricingAdaptor, promptTokens)
 	requestAdaptor.Init(meta)
 	if registry != nil {
 		c.Set(ctxkey.ResponseRewriteHandler, nil)
@@ -213,7 +242,10 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		response, usage, mcpSummary, incrementalCharged, execErr := executeChatMCPToolLoop(c, meta, chatRequest, registry, preConsumedQuota)
 		meta.IsStream = downstreamStream
 		metalib.Set2Context(c, meta)
-		if execErr != nil {
+		if execErr != nil && usage == nil {
+			if refundClaudeAdmission(c, execErr, preConsumedQuota, meta.TokenId) {
+				return execErr
+			}
 			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "mcp_tool_loop_failed")
 			return execErr
 		}
@@ -232,32 +264,35 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 			c.Set(ctxkey.ToolInvocationSummary, merged)
 		}
 
-		choices := make([]openai_compatible.TextResponseChoice, 0, len(response.Choices))
-		for _, choice := range response.Choices {
-			choices = append(choices, openai_compatible.TextResponseChoice{
-				Index:        choice.Index,
-				Message:      choice.Message,
-				FinishReason: choice.FinishReason,
-			})
+		if execErr == nil {
+			choices := make([]openai_compatible.TextResponseChoice, 0, len(response.Choices))
+			for _, choice := range response.Choices {
+				choices = append(choices, openai_compatible.TextResponseChoice{
+					Index:        choice.Index,
+					Message:      choice.Message,
+					FinishReason: choice.FinishReason,
+				})
+			}
+			if capture != nil {
+				prevWriter := c.Writer
+				c.Writer = origWriter
+				defer func() {
+					c.Writer = prevWriter
+				}()
+			}
+			slimResponse := &openai_compatible.SlimTextResponse{Choices: choices, Usage: response.Usage}
+			var renderErr error
+			if downstreamStream {
+				renderErr = renderChatResponseAsResponseAPIStream(c, http.StatusOK, slimResponse, responseAPIRequest, meta)
+			} else {
+				renderErr = renderChatResponseAsResponseAPI(c, http.StatusOK, slimResponse, responseAPIRequest, meta)
+			}
+			if renderErr != nil {
+				execErr = openai.ErrorWrapper(renderErr, "response_rewrite_failed", http.StatusInternalServerError)
+			}
+
 		}
-		if capture != nil {
-			prevWriter := c.Writer
-			c.Writer = origWriter
-			defer func() {
-				c.Writer = prevWriter
-			}()
-		}
-		slimResponse := &openai_compatible.SlimTextResponse{Choices: choices, Usage: response.Usage}
-		var renderErr error
-		if downstreamStream {
-			renderErr = renderChatResponseAsResponseAPIStream(c, http.StatusOK, slimResponse, responseAPIRequest, meta)
-		} else {
-			renderErr = renderChatResponseAsResponseAPI(c, http.StatusOK, slimResponse, responseAPIRequest, meta)
-		}
-		if renderErr != nil {
-			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "response_rewrite_failed_mcp")
-			return openai.ErrorWrapper(renderErr, "response_rewrite_failed", http.StatusInternalServerError)
-		}
+		markResponseSettlement(c, usage, execErr)
 
 		// Preserve the reservation for the single final delta settlement below.
 
@@ -289,7 +324,7 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 				tokenId,
 				apiFormat,
 				apiType,
-				true,
+				execErr == nil,
 				usage.PromptTokens,
 				usage.CompletionTokens,
 				0,
@@ -332,10 +367,10 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 				}
 			}
 		})
-		return nil
+		return execErr
 	}
 
-	convertedRequest, err := requestAdaptor.ConvertRequest(c, relaymode.ChatCompletions, chatRequest)
+	convertedRequest, err := preparedGoogleOrConvertRequest(c, meta, chatRequest, requestAdaptor)
 	if err != nil {
 		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "convert_request_failed")
 		return wrapConvertRequestError(err)
@@ -352,7 +387,10 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 
 	resp, err := requestAdaptor.DoRequest(c, meta, requestBody)
 	if err != nil {
-		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "do_request_failed")
+		if !(c.GetBool(ctxkey.UpstreamRequestPossiblyForwarded) &&
+			retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "transport_uncertain")) {
+			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "do_request_failed")
+		}
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
 	upstreamCapture := wrapUpstreamResponse(resp)
@@ -367,17 +405,24 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 	}
 
 	if isErrorHappened(meta, resp) {
+		if retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "upstream_http_error") {
+			return RelayErrorHandlerWithContext(c, resp)
+		}
 		scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, "upstream_http_error")
 		return RelayErrorHandlerWithContext(c, resp)
 	}
 
 	usage, respErr := requestAdaptor.DoResponse(c, resp, meta)
+	applyNativeGoogleUsageEvidence(c, usage)
 	if upstreamCapture != nil {
 		logUpstreamResponseFromCapture(lg, resp, upstreamCapture, "response_api_fallback")
 	} else {
 		logUpstreamResponseFromBytes(lg, resp, nil, "response_api_fallback")
 	}
 	if respErr != nil {
+		if usage == nil && tooling.ConservativeDeepSeekToolQuota(c) > 0 {
+			usage = &relaymodel.Usage{BillingEstimateReason: "deepseek_tool_response_missing_usage"}
+		}
 		if usage == nil && (tracker == nil || !c.GetBool(ctxkey.UpstreamRequestPossiblyForwarded)) {
 			if refundClaudeAdmission(c, respErr, preConsumedQuota, meta.TokenId) {
 				return respErr
@@ -387,12 +432,20 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		}
 	}
 
+	// Apply measured image charges before the tracker enforces the final receipt,
+	// so separately priced image tokens are not also funded as text tokens.
+	imageChargedBeforeFinalization := usage != nil
+	if imageChargedBeforeFinalization {
+		applyOutputImageCharges(c, &usage, meta)
+	}
 	usage, incrementalCharged, respErr := finalizeStreamingUsage(tracker, usage, respErr)
 	if respErr != nil {
 		openai_compatible.FailStreamWithBridge(c, respErr, usage)
 	}
 
-	applyOutputImageCharges(c, &usage, meta)
+	if !imageChargedBeforeFinalization {
+		applyOutputImageCharges(c, &usage, meta)
+	}
 	applyOutputAudioCharges(c, &usage, meta)
 	applyOutputVideoCharges(c, &usage, meta)
 	tooling.ApplyBuiltinToolCharges(c, &usage, meta, channelRecord, requestAdaptor)
@@ -410,6 +463,9 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 						goto settleResponseUsage
 					}
 				} else {
+					// The captured body is forwarded as is, so its own headers
+					// (e.g. Content-Type) go with it.
+					capture.copyHeadersTo(c.Writer.Header())
 					if statusCode > 0 {
 						c.Writer.WriteHeader(statusCode)
 					}
@@ -422,6 +478,7 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 					c.Set(ctxkey.ResponseRewriteApplied, true)
 				}
 			} else if capture.HeaderWritten() {
+				capture.copyHeadersTo(c.Writer.Header())
 				if statusCode > 0 {
 					c.Writer.WriteHeader(statusCode)
 				}

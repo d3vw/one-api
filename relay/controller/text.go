@@ -13,6 +13,7 @@ import (
 	gmw "github.com/Laisky/gin-middlewares/v7"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/render"
 
 	"github.com/Laisky/one-api/common"
 	"github.com/Laisky/one-api/common/config"
@@ -61,6 +62,9 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	meta.OriginModelName = textRequest.Model
 	textRequest.Model = meta.ActualModelName
 	meta.ActualModelName = textRequest.Model
+	if tariffErr := validateNativeNanoImageTariff(c, meta); tariffErr != nil {
+		return tariffErr
+	}
 	applyThinkingQueryToChatRequest(c, textRequest, meta)
 	// set system prompt if not empty
 	systemPromptReset := setSystemPrompt(ctx, textRequest, meta.ForcedSystemPrompt)
@@ -107,7 +111,7 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	ratio := modelRatio * groupRatio
 	if err := tooling.ValidateChatBuiltinTools(c, textRequest, meta, channelRecord, requestAdaptor); err != nil {
-		return openai.ErrorWrapper(err, "tool_not_allowed", http.StatusBadRequest)
+		return openai.ErrorWrapper(err, builtinToolAdmissionErrorCode(err), http.StatusBadRequest)
 	}
 
 	// Normalize provider-visible instructions, defaults and output limits
@@ -180,7 +184,10 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	if registry != nil {
 		response, usage, mcpSummary, incrementalCharged, execErr := executeChatMCPToolLoop(c, meta, textRequest, registry, preConsumedQuota)
-		if execErr != nil {
+		if execErr != nil && usage == nil {
+			if refundClaudeAdmission(c, execErr, preConsumedQuota, meta.TokenId) {
+				return execErr
+			}
 			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "mcp_tool_loop_failed")
 			return execErr
 		}
@@ -199,7 +206,13 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			c.Set(ctxkey.ToolInvocationSummary, merged)
 		}
 
-		c.JSON(http.StatusOK, response)
+		if execErr == nil {
+			c.Status(http.StatusOK)
+			if err := (render.JSON{Data: response}).Render(c.Writer); err != nil {
+				execErr = openai.ErrorWrapper(err, "write_mcp_response_failed", http.StatusInternalServerError)
+			}
+		}
+		markResponseSettlement(c, usage, execErr)
 
 		// Preserve the reservation for the single final delta settlement below.
 		if usage != nil {
@@ -230,7 +243,7 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 				tokenId,
 				apiFormat,
 				apiType,
-				true,
+				execErr == nil,
 				usage.PromptTokens,
 				usage.CompletionTokens,
 				0,
@@ -271,7 +284,7 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 				}
 			}
 		})
-		return nil
+		return execErr
 	}
 
 	// Reuse the exact request bytes prepared before admission. Do not repeat
@@ -293,7 +306,10 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	if err != nil {
 		// A transport error after dispatch does not prove Cohere rejected work.
 		// Settle the existing allowance once before the outer retry decision.
-		if shouldSkipPreConsumedRefund(c) {
+		if c.GetBool(ctxkey.UpstreamRequestPossiblyForwarded) &&
+			retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "transport_uncertain") {
+			// The admitted hosted tool may have run before transport failure.
+		} else if shouldSkipPreConsumedRefund(c) {
 			settleRetainedRequestAdmission(c, preConsumedQuota, meta.TokenId, "do_request_failed")
 		} else {
 			// Own both the refund and ledger reconciliation before the deferred audit.
@@ -318,6 +334,9 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		}
 	}
 	if isErrorHappened(meta, resp) {
+		if retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "upstream_http_error") {
+			return RelayErrorHandlerWithContext(c, resp)
+		}
 		// refund pre-consumed quota under lifecycle management so shutdown waits for it
 		scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, "upstream_http_error")
 		// Reconcile provisional record to 0 since upstream returned error
@@ -332,12 +351,16 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	// do response
 	c.Set(ctxkey.SkipAdaptorResponseBodyLog, true)
 	usage, respErr := requestAdaptor.DoResponse(c, resp, meta)
+	applyNativeGoogleUsageEvidence(c, usage)
 	if upstreamCapture != nil {
 		logUpstreamResponseFromCapture(lg, resp, upstreamCapture, "chat_completions")
 	} else {
 		logUpstreamResponseFromBytes(lg, resp, nil, "chat_completions")
 	}
 	if respErr != nil {
+		if usage == nil && tooling.ConservativeDeepSeekToolQuota(c) > 0 {
+			usage = &relaymodel.Usage{BillingEstimateReason: "deepseek_tool_response_missing_usage"}
+		}
 		// If usage is available even though writing to client failed (e.g., client cancelled),
 		// proceed to billing to ensure forwarded requests are charged; do not refund pre-consumed quota.
 		// Otherwise, refund pre-consumed quota and return error.
@@ -359,9 +382,17 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	// Enforcement failure stops future work but cannot discard a verified
 	// receipt or the final delta for work already bought from the provider.
+	// Apply measured image charges before the tracker enforces the final receipt,
+	// so separately priced image tokens are not also funded as text tokens.
+	imageChargedBeforeFinalization := usage != nil
+	if imageChargedBeforeFinalization {
+		applyOutputImageCharges(c, &usage, meta)
+	}
 	usage, incrementalCharged, respErr := finalizeStreamingUsage(tracker, usage, respErr)
 
-	applyOutputImageCharges(c, &usage, meta)
+	if !imageChargedBeforeFinalization {
+		applyOutputImageCharges(c, &usage, meta)
+	}
 	applyOutputAudioCharges(c, &usage, meta)
 	applyOutputVideoCharges(c, &usage, meta)
 	tooling.ApplyBuiltinToolCharges(c, &usage, meta, channelRecord, requestAdaptor)
@@ -536,6 +567,7 @@ func getRequestBody(c *gin.Context, meta *metalib.Meta, textRequest *relaymodel.
 	return bytes.NewBuffer(jsonData), nil
 }
 
+// requiresJSONSchemaDowngrade reports whether the selected channel requires the legacy JSON-schema downgrade.
 func requiresJSONSchemaDowngrade(meta *metalib.Meta, request *relaymodel.GeneralOpenAIRequest) bool {
 	if meta == nil || request == nil {
 		return false

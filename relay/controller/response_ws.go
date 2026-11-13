@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Laisky/errors/v2"
 	gmw "github.com/Laisky/gin-middlewares/v7"
@@ -15,6 +16,7 @@ import (
 	"github.com/Laisky/one-api/common/config"
 	"github.com/Laisky/one-api/common/ctxkey"
 	"github.com/Laisky/one-api/model"
+	"github.com/Laisky/one-api/relay/adaptor"
 	"github.com/Laisky/one-api/relay/adaptor/openai"
 	"github.com/Laisky/one-api/relay/channeltype"
 	metalib "github.com/Laisky/one-api/relay/meta"
@@ -58,6 +60,18 @@ func maybeHandleResponseAPIWebSocket(c *gin.Context, meta *metalib.Meta) (bool, 
 		)
 	}
 
+	// Terra's WebSocket response.create frames bypass native HTTP's Standard
+	// service-tier and cache-lifetime guard. Until frame-level price contracts
+	// and actual-tier receipts are qualified, never forward this newly added
+	// model over an unmetered transport. Other model handshakes are unchanged.
+	if strings.EqualFold(strings.TrimSpace(meta.ActualModelName), "gpt-6.1-terra") {
+		return true, openai.ErrorWrapper(
+			errors.New("GPT-6.1 Terra WebSocket billing is not qualified; use HTTP Responses"),
+			"response_websocket_model_billing_not_supported",
+			http.StatusBadRequest,
+		)
+	}
+
 	// Refuse handshakes that did not pin a model. Without a bound model the
 	// per-event WS guard skips enforcement (the guard's backward-compat
 	// branch), which would let a client send response.create events with
@@ -92,9 +106,13 @@ func maybeHandleResponseAPIWebSocket(c *gin.Context, meta *metalib.Meta) (bool, 
 		estimatedPromptTokens = 2000
 	}
 	meta.PromptTokens = estimatedPromptTokens
-	preConsumedQuota, bizErr := preConsumeResponseAPIQuota(c, &openai.ResponseAPIRequest{
-		Model: meta.ActualModelName,
-	}, estimatedPromptTokens, ratio, outputRatio, false, meta)
+	// The handshake is only a provisional hold: no provider create frame has
+	// been received yet. Keep the previous modest tier output estimate here.
+	// Per-frame funding still uses the provider's actual published ceiling when
+	// the CLIENT omits max_output_tokens, before forwarding that frame.
+	handshakeRequest := responseWebSocketHandshakeTierRequest(meta, channelModelConfigs, pricingAdaptor, groupRatio)
+	preConsumedQuota, bizErr := preConsumeResponseAPIQuota(c, handshakeRequest,
+		estimatedPromptTokens, ratio, outputRatio, false, meta)
 	if bizErr != nil {
 		lg.Warn("preConsumeResponseAPIQuota failed for websocket",
 			zap.Error(bizErr.RawError),
@@ -107,8 +125,24 @@ func maybeHandleResponseAPIWebSocket(c *gin.Context, meta *metalib.Meta) (bool, 
 	provisionalLogId := recordProvisionalLog(c, meta, userVisibleModelName(meta, meta.ActualModelName), preConsumedQuota)
 	c.Set(ctxkey.ProvisionalLogId, provisionalLogId)
 
-	// --- Execute WS proxy ---
-	bizErrResult, usage, observedResponses := openai.ResponseAPIWebSocketHandler(c, meta)
+	// The observer captures immutable policy and synchronized work counters.
+	// Both proxy legs drain before the request goroutine touches gin.Context.
+	meter := newDeepSeekWSConservativeMeter(c)
+	tierFunding := newResponseWSTierFunding(c, meta, preConsumedQuota)
+	var frameFunded atomic.Int64
+	bizErrResult, usage, observedResponses := openai.ResponseAPIWebSocketHandlerWithAdmission(
+		c, meta, responseWebSocketToolAdmission(c, meta, &frameFunded, tierFunding), openai.ResponseAPIWebSocketObservers{
+			OnForwardedCreate: meter.onForwardedCreate,
+			OnUpstreamEvent: func(frame []byte) {
+				meter.onUpstreamEvent(frame)
+				tierFunding.observe(frame)
+			},
+		},
+	)
+	// Both proxy goroutines have drained. Include every incremental atomic
+	// frame hold (tier context and native tools) in the existing single settlement/refund and safety-net audit.
+	preConsumedQuota = saturatingQuotaAdd(preConsumedQuota, frameFunded.Load())
+	markPreConsumed(c, preConsumedQuota)
 	if bizErrResult != nil {
 		// WS proxy failed - refund pre-consumed quota. scheduleConservativeRefund
 		// captures the token id on the request goroutine (value param) and marks
@@ -127,6 +161,7 @@ func maybeHandleResponseAPIWebSocket(c *gin.Context, meta *metalib.Meta) (bool, 
 	if usage == nil {
 		usage = &relaymodel.Usage{}
 	}
+	meter.settle(c, meta, &usage)
 
 	lg.Debug("response api websocket completed with usage",
 		zap.Int("prompt_tokens", usage.PromptTokens),
@@ -154,7 +189,7 @@ func maybeHandleResponseAPIWebSocket(c *gin.Context, meta *metalib.Meta) (bool, 
 	// receipts instead use post-billing to finalize the estimated charge and its
 	// provenance in the consume log and request-cost record.
 	//
-	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 && usage.BillingEstimateReason == "" {
+	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 && usage.ToolsCost == 0 && usage.BillingEstimateReason == "" {
 		lg.Warn("response api websocket returned zero usage, keeping pre-consumed quota as-is",
 			zap.Int64("pre_consumed_quota", preConsumedQuota),
 			zap.String("model", meta.ActualModelName),
@@ -177,6 +212,34 @@ func maybeHandleResponseAPIWebSocket(c *gin.Context, meta *metalib.Meta) (bool, 
 		modelRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, ratio)
 
 	return true, nil
+}
+
+// responseWebSocketHandshakeTierRequest reproduces the historical handshake
+// estimate without treating an unobserved future frame as an uncapped request.
+// It does NOT enforce a limit upstream. The per-frame guard must price and
+// reserve the actual create with the provider's published upper bound.
+func responseWebSocketHandshakeTierRequest(meta *metalib.Meta, configs map[string]model.ModelConfigLocal, provider adaptor.Adaptor, groupRatio float64) *openai.ResponseAPIRequest {
+	request := &openai.ResponseAPIRequest{Model: meta.ActualModelName}
+	if groupRatio == 0 {
+		return request
+	}
+	cfg, known := pricing.ResolveModelConfigRatioOnly(meta.ActualModelName, configs, provider, meta.StartTime)
+	if !known || len(cfg.Tiers) == 0 {
+		return request
+	}
+	effective, _ := pricing.ResolveModelConfig(meta.ActualModelName, configs, provider, meta.StartTime)
+	output := int(effective.MaxOutputTokens)
+	if output <= 0 {
+		output = int(effective.MaxTokens)
+	}
+	if output <= 0 {
+		upstream, _ := pricing.ResolveModelConfig(meta.ActualModelName, nil, provider, meta.StartTime)
+		output = int(upstream.MaxOutputTokens)
+	}
+	if output > 0 {
+		request.MaxOutputTokens = &output
+	}
+	return request
 }
 
 // wsPostBillingGateForTest, when non-nil, blocks the asynchronous post-billing

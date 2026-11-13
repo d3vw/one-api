@@ -43,9 +43,23 @@ var relayHelperForTest func(c *gin.Context, relayMode int) *model.ErrorWithStatu
 // provider handling. Parameters: c carries the request and relayMode selects the
 // endpoint family. Returns: a normalized relay error or nil on success.
 func invokeRelayHelper(c *gin.Context, relayMode int) *model.ErrorWithStatusCode {
-	return relayHelper(c, relayMode)
+	// Actual attempts cannot inherit an earlier wire error. A skipped transport
+	// candidate is not a provider attempt: Relay may select lastDispatchErr if
+	// only such candidates remain, so keep its matching capture available.
+	previous, _ := c.Get(ctxkey.ClaudeNativeErrorResponse)
+	c.Set(ctxkey.ClaudeNativeErrorResponse, nil)
+	// Observe the downstream writer for this attempt so a failed delivery is
+	// reported and attributed to the gateway whatever the adaptor returned.
+	tracker, releaseTracker := trackDelivery(c)
+	failure := attributeDeliveryFailure(c, tracker, relayHelper(c, relayMode))
+	releaseTracker()
+	if failure != nil && adaptor.IsRESTTransportMismatch(failure.RawError) {
+		c.Set(ctxkey.ClaudeNativeErrorResponse, previous)
+	}
+	return failure
 }
 
+// relayHelper dispatches the selected API format and returns its relay error.
 func relayHelper(c *gin.Context, relayMode int) *model.ErrorWithStatusCode {
 	// A Live-only model has no REST transport on a Google channel, and Google
 	// itself answers such a request with HTTP 400. Deciding that here, per relay
@@ -137,7 +151,9 @@ func Relay(c *gin.Context) {
 	// Track channel request in flight
 	defer PrometheusMonitor.RecordChannelRequest(relayMeta)()
 
-	bizErr := invokeRelayHelper(c, relayMode)
+	observation := &relayOutcomeObservation{retryOutcome: "not_needed"}
+	bizErr := observation.invoke(c, relayMode)
+	defer func() { observation.failure = bizErr; observation.logFinal(c) }()
 	if bizErr == nil {
 		if c.GetString(asyncvideo.DurableTaskKey) != "" {
 			PrometheusMonitor.RecordRelayRequest(c, relayMeta, startTime, c.Writer.Status() < 400, 0, 0, 0)
@@ -161,6 +177,7 @@ func Relay(c *gin.Context) {
 	requestURL := c.Request.URL.String()
 	// Ensure channel error processing is completed during graceful drain
 	goProcessChannelRelayError(ctx, bizErr, processChannelRelayErrorParams{
+		Attempt:       observation.attempts,
 		RequestID:     requestId,
 		UserId:        userId,
 		TokenId:       tokenId,
@@ -201,6 +218,7 @@ func Relay(c *gin.Context) {
 				errorMessagePreview = errorMessagePreview[:240] + "..."
 			}
 			relayLogParams := processChannelRelayErrorParams{
+				Attempt:       observation.attempts,
 				RequestID:     requestId,
 				RequestURL:    requestURL,
 				UserId:        userId,
@@ -233,6 +251,7 @@ func Relay(c *gin.Context) {
 			)
 			retryTimes = 0
 			retryAllowed = false
+			observation.retryOutcome = "policy_veto"
 		}
 	}
 
@@ -314,6 +333,7 @@ func Relay(c *gin.Context) {
 		channel, err = selectRetryChannel(gmw.Ctx(c), group, originalModel, failedChannels, selectionPolicy)
 		if err != nil {
 			relayLogParams := processChannelRelayErrorParams{
+				Attempt:       observation.attempts,
 				RequestID:     requestId,
 				RequestURL:    requestURL,
 				UserId:        userId,
@@ -331,14 +351,17 @@ func Relay(c *gin.Context) {
 				zap.Int("remaining_attempts", i-1),
 				zap.String("retry_selection_policy", string(selectionPolicy)),
 				zap.Bool("server_transient", isServerTransient),
+				zap.String("log_stage", "retry_decision"),
 			)
 			if isExpectedChannelSelectionExhaustedError(err) {
+				observation.retryOutcome = "no_alternative"
 				lg.Warn("relay retry exhausted: no alternative channel available",
-					append(selectionFields, zap.String("selection_error", err.Error()))...,
+					append(selectionFields, zap.String("selection_error", err.Error()), zap.String("retry_outcome", "no_alternative"))...,
 				)
 			} else {
+				observation.retryOutcome = "selection_failed"
 				lg.Error("relay retry channel selection failed",
-					append(selectionFields, zap.Error(err))...,
+					append(selectionFields, zap.Error(err), zap.String("retry_outcome", "selection_failed"))...,
 				)
 			}
 
@@ -357,6 +380,7 @@ func Relay(c *gin.Context) {
 		// channel is a DIFFERENT channel than the one bound onto lg, so name it
 		// explicitly under its own key instead of shadowing the bound channel_id.
 		lg.Info("using channel to retry",
+			zap.String("log_stage", "retry_decision"), zap.String("retry_outcome", "selected"), zap.Int("relay_next_attempt", observation.attempts+1),
 			zap.String("retry_channel", channel.Ref().String()),
 			zap.Int64("retry_channel_priority", channel.GetPriority()),
 			zap.String("retry_selection_policy", string(selectionPolicy)),
@@ -382,7 +406,7 @@ func Relay(c *gin.Context) {
 		retryStartTime := time.Now()
 		retryMeta := meta.GetByContext(c)
 
-		bizErr = invokeRelayHelper(c, relayMode)
+		bizErr = observation.invoke(c, relayMode)
 		if bizErr == nil {
 			// Record successful retry
 			PrometheusMonitor.RecordRelayRequest(c, retryMeta, retryStartTime, true, 0, 0, 0)
@@ -409,6 +433,7 @@ func Relay(c *gin.Context) {
 		retryActualModel := retryMeta.ActualModelName
 		actualModel = retryActualModel
 		goProcessChannelRelayError(ctx, bizErr, processChannelRelayErrorParams{
+			Attempt:       observation.attempts,
 			RequestID:     requestId,
 			UserId:        userId,
 			TokenId:       tokenId,
@@ -434,9 +459,14 @@ func Relay(c *gin.Context) {
 				!errors.Is(bizErr.RawError, context.DeadlineExceeded) {
 				continue
 			}
+			observation.retryOutcome = "policy_veto"
 			lg.Debug("relay retry stopped after provider failure", zap.String("retry_skip_reason", stopErr.Error()))
 			break
 		}
+	}
+
+	if observation.retryOutcome == "budget_exhausted" {
+		observation.retryOutcome = relayObservedRetryStop(c, retryAllowed)
 	}
 
 	// An exhausted local transport candidate is not evidence that the caller
@@ -458,7 +488,8 @@ func Relay(c *gin.Context) {
 		// *bizErr synchronously at spawn time (see goProcessChannelRelayError), so
 		// rewriting Message here no longer races the error-processing goroutine.
 		bizErr.Error.Message = helper.MessageWithRequestId(bizErr.Error.Message, requestId)
-		if writeRelayFinalError(c, bizErr) && shouldDebugLog {
+		observation.errorResponseWritten = writeRelayFinalError(c, bizErr)
+		if observation.errorResponseWritten && shouldDebugLog {
 			rcontroller.LogClientResponse(c, "client error response sent")
 		}
 	}
@@ -514,6 +545,7 @@ func selectRetryChannel(ctx context.Context, group string, originalModel string,
 	return channel, nil
 }
 
+// RelayNotImplemented writes the unsupported-endpoint response to the request context.
 func RelayNotImplemented(c *gin.Context) {
 	msg := "API not implemented"
 	errObj := model.Error{
@@ -528,6 +560,7 @@ func RelayNotImplemented(c *gin.Context) {
 	})
 }
 
+// RelayNotFound writes the unknown-endpoint response to the request context.
 func RelayNotFound(c *gin.Context) {
 	msg := fmt.Sprintf("Invalid URL (%s %s)", c.Request.Method, c.Request.URL.Path)
 	errObj := model.Error{
