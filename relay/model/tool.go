@@ -12,10 +12,11 @@ import (
 // It contains metadata about the tool and its associated function or MCP server configuration.
 // This struct supports both function-based tools and Remote MCP server tools.
 type Tool struct {
-	Id       string    `json:"id,omitempty"`       // Unique identifier for the tool
-	Type     string    `json:"type,omitempty"`     // Tool type (e.g., "function", "mcp"), may be empty when splicing claude tools stream messages
-	Function *Function `json:"function,omitempty"` // Function definition (for type="function")
-	Index    *int      `json:"index,omitempty"`    // Index identifies which function call the delta is for in streaming responses
+	ExtraContent *ToolExtraContent `json:"extra_content,omitempty"`
+	Id           string            `json:"id,omitempty"`       // Unique identifier for the tool
+	Type         string            `json:"type,omitempty"`     // Tool type (e.g., "function", "mcp"), may be empty when splicing claude tools stream messages
+	Function     *Function         `json:"function,omitempty"` // Function definition (for type="function")
+	Index        *int              `json:"index,omitempty"`    // Index identifies which function call the delta is for in streaming responses
 	// Web-search specific configuration (type="web_search")
 	SearchContextSize *string           `json:"search_context_size,omitempty"`
 	Filters           *WebSearchFilters `json:"filters,omitempty"`
@@ -141,28 +142,35 @@ func (t *Tool) UnmarshalJSON(data []byte) error {
 	type alias Tool
 	var raw struct {
 		alias
-		Function    *Function `json:"function"`
-		Name        string    `json:"name"`
-		Description string    `json:"description"`
-		Parameters  any       `json:"parameters"`
-		Arguments   any       `json:"arguments"`
-		Required    []string  `json:"required"`
-		Strict      *bool     `json:"strict"`
+		Function    *Function       `json:"function"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+		Arguments   any             `json:"arguments"`
+		Required    []string        `json:"required"`
+		Strict      *bool           `json:"strict"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return errors.Wrap(err, "unmarshal tool")
 	}
 
+	var parameters any
+	if len(raw.Parameters) > 0 {
+		if err := DecodeSchemaJSON(raw.Parameters, &parameters); err != nil {
+			return errors.Wrap(err, "decode tool parameters")
+		}
+	}
+
 	*t = Tool(raw.alias)
 	t.Function = raw.Function
 
 	if t.Function == nil {
-		if hasFunctionShape(raw.Name, raw.Description, raw.Parameters, raw.Arguments, raw.Required, raw.Strict) {
+		if hasFunctionShape(raw.Name, raw.Description, parameters, raw.Arguments, raw.Required, raw.Strict) {
 			t.Function = &Function{
 				Name:        raw.Name,
 				Description: raw.Description,
-				Parameters:  raw.Parameters,
+				Parameters:  parameters,
 				Arguments:   raw.Arguments,
 				Required:    raw.Required,
 				Strict:      raw.Strict,
@@ -178,8 +186,8 @@ func (t *Tool) UnmarshalJSON(data []byte) error {
 	if raw.Description != "" && t.Function.Description == "" {
 		t.Function.Description = raw.Description
 	}
-	if raw.Parameters != nil && t.Function.Parameters == nil {
-		t.Function.Parameters = raw.Parameters
+	if parameters != nil && t.Function.Parameters == nil {
+		t.Function.Parameters = parameters
 	}
 	if raw.Arguments != nil && t.Function.Arguments == nil {
 		t.Function.Arguments = raw.Arguments

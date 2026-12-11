@@ -6,7 +6,7 @@ import (
 	"net/http"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -116,6 +116,10 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 	fullTextResponse.Created = createdTime
 	if len(palmResponse.Candidates) > 0 {
 		responseText = palmResponse.Candidates[0].Content
+	} else {
+		// A body without candidates (e.g. a JSON error) is not an answer;
+		// report it so a Claude client never sees the stream as complete.
+		openai_compatible.MarkStreamInterrupted(c)
 	}
 
 	if err := openai_compatible.RenderStreamChunkWithBridge(c, fullTextResponse); err != nil {
@@ -142,16 +146,10 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 		return openai.ErrorWrapper(errors.WithStack(err), "unmarshal_response_body_failed", http.StatusInternalServerError), nil
 	}
 	if palmResponse.Error.Code != 0 || len(palmResponse.Candidates) == 0 {
-		return &model.ErrorWithStatusCode{
-			Error: model.Error{
-				Message:  palmResponse.Error.Message,
-				Type:     model.ErrorType(palmResponse.Error.Status),
-				Param:    "",
-				Code:     palmResponse.Error.Code,
-				RawError: errors.New(palmResponse.Error.Message),
-			},
-			StatusCode: resp.StatusCode,
-		}, nil
+		// The error envelope (or the missing candidates) is PaLM's answer, so
+		// the error is provider-marked.
+		return model.NewUpstreamError(resp.StatusCode, palmResponse.Error.Message,
+			model.ErrorType(palmResponse.Error.Status), palmResponse.Error.Code), nil
 	}
 	fullTextResponse := responsePaLM2OpenAI(&palmResponse)
 	fullTextResponse.Model = modelName

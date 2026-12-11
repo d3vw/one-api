@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -160,8 +160,8 @@ func TestCohereAcceptedTransportReset(t *testing.T) {
 				requestID := fmt.Sprintf("cohere-reset-%d", time.Now().UnixNano())
 				recorder := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(recorder)
-				gmw.SetLogger(c, logger.Logger)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"embed-v4.0","input":["hello"],"input_type":"search_query"}`))
+				gmw.SetLogger(c, logger.Logger)
 				c.Request.Header.Set("Content-Type", "application/json")
 				for key, value := range map[string]any{
 					ctxkey.Id: ownerID, ctxkey.TokenId: tokenID, ctxkey.TokenName: token.Name,

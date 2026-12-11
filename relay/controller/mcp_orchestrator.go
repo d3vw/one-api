@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -371,7 +371,7 @@ func executeChatMCPToolLoop(c *gin.Context, meta *metalib.Meta, request *relaymo
 	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
 	ratio := modelRatio * groupRatio
 	tierConfig, _ := pricing.ResolveModelConfigRatioOnly(request.Model, channelModelConfigs, pricingAdaptor, meta.StartTime)
-	tiered := len(tierConfig.Tiers) > 0
+	tiered := promptCacheContractFor(meta, request.Model).completeAdmission(tierConfig)
 
 	var accumulated *relaymodel.Usage
 	var incrementalCharged int64
@@ -533,6 +533,7 @@ func doChatRequestOnce(c *gin.Context, meta *metalib.Meta, adaptorInstance adapt
 	if len(preparedBody) > 0 && len(preparedBody[0]) > 0 {
 		jsonData = preparedBody[0]
 	} else {
+		scopeChatRequestForDestination(c, meta, request)
 		convertedRequest, err := adaptorInstance.ConvertRequest(c, meta.Mode, request)
 		if err != nil {
 			return nil, nil, openai.ErrorWrapper(err, "convert_request_failed", 500)
@@ -542,13 +543,19 @@ func doChatRequestOnce(c *gin.Context, meta *metalib.Meta, adaptorInstance adapt
 		if err != nil {
 			return nil, nil, openai.ErrorWrapper(err, "marshal_converted_request_failed", 500)
 		}
+		if jsonData, err = applyClientPromptCacheOptions(c, meta, jsonData); err != nil {
+			return nil, nil, wrapConvertRequestError(err)
+		}
 	}
 	resp, err := adaptorInstance.DoRequest(c, meta, strings.NewReader(string(jsonData)))
 	if err != nil {
 		return nil, nil, openai.ErrorWrapper(err, "do_request_failed", 500)
 	}
 	if isErrorHappened(meta, resp) {
-		return nil, nil, RelayErrorHandlerWithContext(c, resp)
+		// A provider error carrying a usage receipt is accepted, paid work for
+		// this round; the loop retains it instead of refunding the round.
+		paid := paidUpstreamErrorUsage(c, meta, adaptorInstance, resp)
+		return nil, paid, RelayErrorHandlerWithContext(c, resp)
 	}
 
 	origWriter := c.Writer
@@ -691,6 +698,7 @@ func executeMCPToolCalls(c *gin.Context, registry *mcpToolRegistry, calls []rela
 // is the canonical round. Returns: exact provider bytes or a preparation error;
 // dispatch reuses the bytes without repeating conversion.
 func prepareMCPChatRound(c *gin.Context, meta *metalib.Meta, adaptorInstance adaptor.Adaptor, request *relaymodel.GeneralOpenAIRequest) ([]byte, *relaymodel.ErrorWithStatusCode) {
+	scopeChatRequestForDestination(c, meta, request)
 	converted, err := adaptorInstance.ConvertRequest(c, meta.Mode, request)
 	if err != nil {
 		return nil, openai.ErrorWrapper(err, "convert_request_failed", 500)
@@ -700,6 +708,9 @@ func prepareMCPChatRound(c *gin.Context, meta *metalib.Meta, adaptorInstance ada
 	body, err := json.Marshal(converted)
 	if err != nil {
 		return nil, openai.ErrorWrapper(err, "marshal_converted_request_failed", 500)
+	}
+	if body, err = applyClientPromptCacheOptions(c, meta, body); err != nil {
+		return nil, wrapConvertRequestError(err)
 	}
 	return body, nil
 }

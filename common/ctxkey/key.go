@@ -53,6 +53,9 @@ const (
 	// Set in: middleware/distributor (or from explicit selection).
 	// Read widely for billing, logging, and meta.
 	ChannelId = "channel_id"
+	// ChannelUpstreamRevision is the routed channel snapshot's UpstreamRevision
+	// (int64). Cooldown outcomes are recorded only against that revision.
+	ChannelUpstreamRevision = "channel_upstream_revision"
 
 	// ChannelUUID is the external UUID of the selected channel.
 	// Set in: middleware/distributor after the channel row is selected.
@@ -244,6 +247,13 @@ const (
 	// Read in: embedding adaptors and quota billing to preserve multimodal costs.
 	EmbeddingPromptTokensDetails = "embedding_prompt_tokens_details"
 
+	// EmbeddingInputMedia stores the non-text items an admitted embedding request
+	// carried (*relaymodel.EmbeddingMediaItems, nil for text-only input).
+	// Set in: relay/controller admission (estimatePromptUsage) per attempt.
+	// Read in: relay/controller after the upstream response, to attach it to the
+	// receipt so settlement prices unattributed tokens at the highest modality price.
+	EmbeddingInputMedia = "embedding_input_media"
+
 	// RateLimit is the per-channel request-per-minute limit (integer).
 	// Set in: middleware/distributor based on channel.RateLimit (or 0 if disabled).
 	// Read in: middleware/rate-limit to enforce QPS/RPM limits.
@@ -396,6 +406,18 @@ const (
 	// to apply conservative no-underbilling policy on ambiguous failures by avoiding
 	// automatic pre-consume refunds once forwarding has started.
 	UpstreamRequestPossiblyForwarded = "upstream_request_possibly_forwarded"
+
+	// GeminiCompleteToolStreamState stores per-candidate complete tool-call counters.
+	// Set/read in: Gemini streaming response conversion on the request goroutine.
+	GeminiCompleteToolStreamState = "gemini_complete_tool_stream_state"
+
+	// GeminiVertexPartPositions enables native Vertex Part order projection.
+	// Set in: Vertex Gemini request conversion. Read in: Gemini response conversion.
+	GeminiVertexPartPositions = "gemini_vertex_part_positions"
+
+	// GeminiNativePartStreamPositions stores cumulative per-candidate Part offsets.
+	// Set/read in: Gemini streaming response conversion on the request goroutine.
+	GeminiNativePartStreamPositions = "gemini_native_part_stream_positions"
 
 	// GeminiOutputIncomplete means not all upstream image output was represented downstream.
 	GeminiOutputIncomplete = "gemini_output_incomplete"

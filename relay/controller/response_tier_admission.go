@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/gin-gonic/gin"
 
 	"github.com/Laisky/one-api/common/ctxkey"
@@ -36,11 +36,13 @@ func prepareResponseTierBody(c *gin.Context, meta *metalib.Meta, request *openai
 	return data, nil
 }
 
-// quoteResponseTierAdmission prices only active tier contracts against the
-// actual prepared native request. Parameters: c and meta supply effective
-// pricing, request and promptTokens retain standalone helper compatibility, and
-// prepared optionally supplies exact provider bytes. Returns: a complete tier
-// allowance, whether tiers apply, or a wrapped invalid-pricing/body error.
+// quoteResponseTierAdmission prices active tier contracts and metered
+// prompt-cache contracts (see promptCacheContract) against the actual prepared
+// native request.
+// Parameters: c and meta supply effective pricing, request and promptTokens
+// retain standalone helper compatibility, and prepared optionally supplies exact
+// provider bytes. Returns: a complete allowance, whether a qualified contract
+// applies, or a wrapped invalid-pricing/body error.
 func quoteResponseTierAdmission(c *gin.Context, meta *metalib.Meta, request *openai.ResponseAPIRequest, promptTokens int, prepared []byte) (int64, bool, error) {
 	if c == nil || meta == nil || request == nil {
 		return 0, false, errors.WithStack(errors.New("Responses tier quote requires request metadata"))
@@ -54,7 +56,8 @@ func quoteResponseTierAdmission(c *gin.Context, meta *metalib.Meta, request *ope
 	}
 	provider := resolvePricingAdaptor(meta)
 	cfg, known := pricing.ResolveModelConfigRatioOnly(request.Model, configs, provider, meta.StartTime)
-	if !known || len(cfg.Tiers) == 0 {
+	contract := promptCacheContractFor(meta, request.Model)
+	if !known || !contract.completeAdmission(cfg) {
 		return 0, false, nil
 	}
 	quoted := request
@@ -74,11 +77,8 @@ func quoteResponseTierAdmission(c *gin.Context, meta *metalib.Meta, request *ope
 	if quoted.MaxOutputTokens != nil {
 		maxOutput = *quoted.MaxOutputTokens
 	}
-	write5m, write1h, err := tierAdmissionCacheWrites(payload)
-	if err != nil {
-		return 0, true, errors.Wrap(err, "inspect prepared Responses cache controls")
-	}
 	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
+	var err error
 	budgetPromptTokens := promptTokens
 	// An authoritative free group needs no inherited token allowance. Ordinary
 	// owner-binding authorization has already completed before this quote.
@@ -92,13 +92,17 @@ func quoteResponseTierAdmission(c *gin.Context, meta *metalib.Meta, request *ope
 			return 0, true, errors.Wrap(err, "budget owned Responses continuation")
 		}
 	}
+	write5m, write1h, err := tierAdmissionCacheWritesForDispatch(c, meta, quoted.Model, payload, budgetPromptTokens, configs, provider)
+	if err != nil {
+		return 0, true, errors.Wrap(err, "inspect prepared Responses cache controls")
+	}
 	modelRatio := pricing.ResolveModelRatioAt(quoted.Model, configs, channelRatios, provider, meta.StartTime)
 	quote, applies, err := quotautil.EstimateTierAdmission(quotautil.ComputeInput{
 		Usage: &relaymodel.Usage{PromptTokens: budgetPromptTokens}, ModelName: quoted.Model,
 		ModelRatio: modelRatio, ChannelModelRatio: channelRatios, GroupRatio: groupRatio,
 		ChannelModelConfigs: configs, ChannelCompletionRatio: completionRatios,
 		PricingAdaptor: provider, RequestTime: meta.StartTime,
-	}, maxOutput, 0, quotautil.AdmissionOptions{CacheWrite5m: write5m, CacheWrite1h: write1h})
+	}, maxOutput, 0, contract.admissionOptions(write5m, write1h, 0))
 	if err != nil {
 		return 0, applies, errors.Wrap(err, "quote complete Responses tier allowance")
 	}
@@ -122,7 +126,7 @@ func responseTierAdmissionPromptBudget(request *openai.ResponseAPIRequest, estim
 		return estimated, nil
 	}
 	effective, _ := pricing.ResolveModelConfig(request.Model, configs, provider, at)
-	upstream, _ := pricing.ResolveModelConfig(request.Model, nil, provider, at)
+	upstream, _ := pricing.ResolveModelMetadata(request.Model, provider, at)
 	// A channel-specific context override is an administrative estimate, not
 	// proof that the upstream will reject larger inputs. Prefer the higher
 	// upstream-published bound where it is available.

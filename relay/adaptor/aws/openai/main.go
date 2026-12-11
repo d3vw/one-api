@@ -6,7 +6,7 @@ import (
 	"net/http"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -64,7 +64,7 @@ func ConvertRequest(textRequest relaymodel.GeneralOpenAIRequest) *Request {
 
 	// Handle inference parameters
 	if textRequest.MaxTokens == 0 {
-		openaiReq.MaxTokens = config.DefaultMaxToken
+		openaiReq.MaxTokens = textRequest.FallbackMaxTokens()
 	} else {
 		openaiReq.MaxTokens = textRequest.MaxTokens
 	}

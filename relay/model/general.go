@@ -32,10 +32,12 @@ type ResponseFormat struct {
 }
 
 type JSONSchema struct {
-	Description string         `json:"description,omitempty"`
-	Name        string         `json:"name"`
-	Schema      map[string]any `json:"schema,omitempty"`
-	Strict      *bool          `json:"strict,omitempty"`
+	// nativeSchemaChannel is trusted in-memory provenance, never caller wire data.
+	nativeSchemaChannel int
+	Description         string         `json:"description,omitempty"`
+	Name                string         `json:"name"`
+	Schema              map[string]any `json:"schema,omitempty"`
+	Strict              *bool          `json:"strict,omitempty"`
 }
 
 type Audio struct {
@@ -69,6 +71,11 @@ type GeneralOpenAIRequest struct {
 	// MaxTokens is not deprecated; most open-source models use max_tokens, not max_completion_tokens.
 	MaxTokens           int  `json:"max_tokens,omitempty"`
 	MaxCompletionTokens *int `json:"max_completion_tokens,omitempty"`
+	// DefaultMaxTokens is the output-token limit the gateway resolved for this
+	// request, min(model maximum output, DEFAULT_MAX_TOKEN), which converters
+	// send when the client set no limit. Zero means unresolved. It is never
+	// serialized and never read from client JSON.
+	DefaultMaxTokens int `json:"-"`
 	// N is how many chat completion choices to generate for each input message,
 	// default to 1.
 	N *int `json:"n,omitempty" binding:"omitempty,min=0"`
@@ -102,8 +109,11 @@ type GeneralOpenAIRequest struct {
 	ToolChoice       any             `json:"tool_choice,omitempty"`
 	ParallelTooCalls *bool           `json:"parallel_tool_calls,omitempty"`
 	User             string          `json:"user,omitempty"`
-	FunctionCall     any             `json:"function_call,omitempty"`
-	Functions        []Function      `json:"functions,omitempty"`
+	// PromptCacheKey is OpenAI's prompt_cache_key. Only a tenant-scoped value
+	// set for a native OpenAI destination is ever encoded; see PromptCacheKey.
+	PromptCacheKey PromptCacheKey `json:"prompt_cache_key,omitzero"`
+	FunctionCall   any            `json:"function_call,omitempty"`
+	Functions      []Function     `json:"functions,omitempty"`
 	// https://platform.openai.com/docs/api-reference/embeddings/create
 	Input          any    `json:"input,omitempty"`
 	EncodingFormat string `json:"encoding_format,omitempty"`
@@ -263,6 +273,10 @@ type ClaudeRequest struct {
 	ToolChoice    any             `json:"tool_choice,omitempty"`
 	Thinking      *Thinking       `json:"thinking,omitempty"`
 	Metadata      any             `json:"metadata,omitempty"`
+	// PromptCacheKey is a gateway extension carrying OpenAI's prompt_cache_key
+	// for Claude clients served by native OpenAI. It is never encoded unless
+	// the OpenAI converter scopes it; see PromptCacheKey.
+	PromptCacheKey PromptCacheKey `json:"prompt_cache_key,omitzero"`
 }
 
 // ClaudeMessage represents a message that can have either string or structured content

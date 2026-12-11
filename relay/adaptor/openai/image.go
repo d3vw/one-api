@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -32,8 +32,19 @@ import (
 // 	return nil, nil
 // }
 
+// ImageHandler relays an Images API generation or edit response and returns
+// its usage for billing. A 2xx event stream, which GPT Image models send for
+// stream=true, is relayed as it arrives by imageStreamHandler; any other 2xx
+// body must be the JSON image response and is forwarded unchanged; a non-2xx
+// body becomes a structured upstream error. Parameters: c is the client
+// request and resp the provider response. Returns: an error for the client or
+// nil, and the usage, which is also returned with a delivery error so
+// forwarded work is still billed.
 func ImageHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusCode, *model.Usage) {
 	lg := gmw.GetLogger(c)
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && isImageEventStream(resp) {
+		return imageStreamHandler(c, resp)
+	}
 	var imageResponse ImageResponse
 	responseBody, err := io.ReadAll(resp.Body)
 
@@ -132,6 +143,7 @@ func buildImageUpstreamError(responseBody []byte, statusCode int) *model.ErrorWi
 			upstreamErr.Message = boundImageErrorMessage(upstreamErr.Message)
 			upstreamErr.Param = boundImageLogField(upstreamErr.Param)
 			upstreamErr.Code = boundImageErrorCode(upstreamErr.Code)
+			upstreamErr.FromUpstream = true
 			upstreamErr.RawError = errors.New(upstreamErr.Message)
 			return &model.ErrorWithStatusCode{Error: upstreamErr, StatusCode: statusCode}
 		}

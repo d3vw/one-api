@@ -11,7 +11,7 @@ import (
 
 	"github.com/Laisky/errors/v2"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -19,7 +19,9 @@ import (
 	commonsse "github.com/Laisky/one-api/common/sse"
 	"github.com/Laisky/one-api/relay/adaptor"
 	"github.com/Laisky/one-api/relay/adaptor/common/toolnamesafe"
+	"github.com/Laisky/one-api/relay/adaptor/doubao"
 	"github.com/Laisky/one-api/relay/adaptor/openai_compatible"
+	"github.com/Laisky/one-api/relay/adaptor/openrouter"
 	"github.com/Laisky/one-api/relay/channeltype"
 	"github.com/Laisky/one-api/relay/meta"
 	"github.com/Laisky/one-api/relay/model"
@@ -36,6 +38,10 @@ func (a *Adaptor) DoRequest(c *gin.Context,
 	// initiates a WebSocket upgrade. For regular HTTP POST requests we always
 	// use the standard HTTP transport — it is more stable and avoids the extra
 	// complexity of a WS→SSE bridge.
+	requestBody, err := applyPromptCacheExplicitPin(c, meta, requestBody)
+	if err != nil {
+		return nil, errors.Wrap(err, "apply admitted prompt-cache billing policy")
+	}
 	return adaptor.DoRequestHelper(a, c, meta, requestBody)
 }
 
@@ -45,6 +51,25 @@ func (a *Adaptor) DoResponse(c *gin.Context,
 	resp *http.Response,
 	meta *meta.Meta) (usage *model.Usage,
 	err *model.ErrorWithStatusCode) {
+	if meta != nil && meta.ChannelType == channeltype.OpenRouter {
+		// OpenRouter reports the real charge of the provider it routed to in
+		// usage.cost; settlement floors at it (BillsAtLeastReportedCost).
+		if observer := openrouter.ObserveReportedCost(resp); observer != nil {
+			defer func() {
+				if costUSD, found := observer.Finish(); found {
+					openrouter.AttachReportedCost(c, usage, costUSD)
+				}
+			}()
+		}
+	}
+	if receipt := observeRawUsageReceipt(resp, meta); receipt != nil {
+		defer func() {
+			// Non-stream Claude conversion deliberately returns nil usage so the
+			// controller still writes ConvertedResponse before settling its receipt.
+			convertedBody := err == nil && !meta.IsStream && c.GetBool(ctxkey.ClaudeMessagesConversion)
+			usage = receipt.finish(c, usage, convertedBody)
+		}()
+	}
 	if meta.IsStream {
 		var responseText string
 		handledClaudeStream := false
@@ -134,7 +159,11 @@ func (a *Adaptor) DoResponse(c *gin.Context,
 				err, usage = Handler(c, resp, meta.PromptTokens, meta.ActualModelName)
 			}
 		case relaymode.Embeddings:
-			err, usage = EmbeddingHandler(c, resp, meta.PromptTokens, meta.ActualModelName)
+			if RequiresNativeEmbeddingBody(meta) {
+				err, usage = doubao.MultimodalEmbeddingHandler(c, resp, meta)
+			} else {
+				err, usage = EmbeddingHandler(c, resp, meta.PromptTokens, meta.ActualModelName)
+			}
 		default:
 			err, usage = Handler(c, resp, meta.PromptTokens, meta.ActualModelName)
 		}
@@ -243,7 +272,7 @@ func (a *Adaptor) convertNonStreamingToClaudeResponse(c *gin.Context, resp *http
 					Type:  "tool_use",
 					ID:    ids.Allocate(toolCall.Id),
 					Name:  name,
-					Input: openai_compatible.ClaudeToolInputFromArguments(args),
+					Input: openai_compatible.ClaudeToolInput(c, name, args),
 				})
 			}
 		}
@@ -319,7 +348,7 @@ func (a *Adaptor) ConvertResponseAPIToClaudeResponse(c *gin.Context, resp *http.
 				Type:  "tool_use",
 				ID:    ids.Allocate(id),
 				Name:  toolnamesafe.RestoreToolName(c, name),
-				Input: openai_compatible.ClaudeToolInputFromArguments(outputItem.Arguments),
+				Input: openai_compatible.ClaudeToolInput(c, name, outputItem.Arguments),
 			})
 		}
 	}
@@ -443,4 +472,13 @@ func (a *Adaptor) convertStreamingToClaudeResponse(c *gin.Context, resp *http.Re
 	maps.Copy(newResp.Header, resp.Header)
 
 	return newResp, nil
+}
+
+// BillsAtLeastReportedCost implements adaptor.ReportedCostBillingPolicy for the
+// channel this adaptor serves. OpenRouter channels report the real charge of
+// the provider each request was routed to (usage.cost), which can exceed the
+// listed top-provider tariff, so settlement floors at it. It takes no
+// parameters and returns true only for OpenRouter channels.
+func (a *Adaptor) BillsAtLeastReportedCost() bool {
+	return a.ChannelType == channeltype.OpenRouter
 }

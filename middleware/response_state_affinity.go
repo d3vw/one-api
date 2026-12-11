@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -64,10 +64,12 @@ func parseConversationSelector(raw json.RawMessage) string {
 // response or conversation (provider affinity, proposal ST-005 / row R01). It
 // returns a channel only when the binding is present AND the bound channel is
 // still eligible for this request (enabled, serves the group, supports the model,
-// endpoint, and — for websocket handshakes — the Responses websocket transport,
-// row R07). Any miss, unhealthy binding, or store error returns nil so the caller
-// falls back to normal selection and the fallback path replays canonical items
-// (rows R02, R05). It is a no-op unless the feature is enabled for this owner.
+// has a routable exact ability for that group and model -- present, enabled and
+// not cooling down, see model.AbilityRoutable -- endpoint, and — for
+// websocket handshakes — the Responses websocket transport, row R07). Any miss,
+// unhealthy binding, or store error returns nil so the caller falls back to
+// normal selection and the fallback path replays canonical items (rows R02, R05).
+// It is a no-op unless the feature is enabled for this owner.
 func responseStateAffinityChannel(c *gin.Context, relayMode int, userGroup, requestModel string, isResponseWSHandshake bool) *model.Channel {
 	if relayMode != relaymode.ResponseAPI {
 		return nil
@@ -137,6 +139,25 @@ func responseStateAffinityChannel(c *gin.Context, relayMode int, userGroup, requ
 	if requestModel != "" && !channel.SupportsModel(requestModel) {
 		return unpinned()
 	}
+	// Honor the same exact-ability eligibility as normal routing: a binding is a
+	// soft preference, so a (group, model, channel) ability that normal selection
+	// would not pick -- missing (model hidden or removed), disabled, or cooling
+	// down -- falls back to normal selection and canonical replay instead of
+	// re-sending to that channel.
+	lg := gmw.GetLogger(c)
+	if requestModel != "" {
+		routable, err := model.AbilityRoutable(ctx, userGroup, requestModel, channel.Id)
+		if err != nil {
+			lg.Debug("response state affinity routability check failed; using normal selection",
+				zap.Int("channel_id", channel.Id), zap.Error(err))
+			return unpinned()
+		}
+		if !routable {
+			lg.Debug("response state affinity binding is not routable; using normal selection",
+				zap.Int("channel_id", channel.Id))
+			return unpinned()
+		}
+	}
 	if !channelSupportsEndpointWithContext(c, channel, relayMode) {
 		return unpinned()
 	}
@@ -145,7 +166,7 @@ func responseStateAffinityChannel(c *gin.Context, relayMode int, userGroup, requ
 	}
 
 	metrics.RecordStateEvent(metrics.StateCategoryAffinity, metrics.StateOutcomePinned)
-	gmw.GetLogger(c).Debug("response state affinity pinned bound channel",
+	lg.Debug("response state affinity pinned bound channel",
 		zap.Int("channel_id", channel.Id),
 		zap.Int("user_id", userID),
 	)

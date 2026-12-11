@@ -2,11 +2,12 @@ package controller
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -75,6 +76,11 @@ func maybeHandleRealtime(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	return nil
 }
 
+// getPromptTokens estimates the prompt tokens of a relay request for its mode.
+// Parameters: ctx carries the request logger, textRequest is the parsed request
+// and relayMode selects which fields form the prompt. Chat requests count every
+// provider-visible prompt field, including tool and response schemas (see
+// chatPromptTokens). It returns the estimate, or 0 for an unhandled mode.
 func getPromptTokens(ctx context.Context, textRequest *relaymodel.GeneralOpenAIRequest, relayMode int) int {
 	switch relayMode {
 	case relaymode.ChatCompletions:
@@ -85,7 +91,7 @@ func getPromptTokens(ctx context.Context, textRequest *relaymodel.GeneralOpenAIR
 		}
 
 		// text request
-		return openai.CountTokenMessages(ctx, textRequest.Messages, textRequest.Model)
+		return chatPromptTokens(ctx, textRequest, textRequest.Model)
 	case relaymode.Completions:
 		return openai.CountTokenInput(textRequest.Prompt, textRequest.Model)
 	case relaymode.Moderations:
@@ -110,7 +116,10 @@ func getPromptTokens(ctx context.Context, textRequest *relaymodel.GeneralOpenAIR
 	return 0
 }
 
-func getPreConsumedQuota(textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64, completionRatio float64) int64 {
+// getPreConsumedQuota prices flat Chat admission. ratio pays for the original
+// extra prompt buffer and output scale; promptRate prices the estimated input
+// itself. It preserves legacy rounding unless the cache-read premium applies.
+func getPreConsumedQuota(textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio, promptRate, completionRatio float64) int64 {
 	promptQuota := float64(config.PreConsumedQuota+int64(promptTokens)) * ratio
 	completionQuota := 0.0
 	// Prefer max_completion_tokens; fall back to deprecated max_tokens
@@ -120,7 +129,22 @@ func getPreConsumedQuota(textRequest *relaymodel.GeneralOpenAIRequest, promptTok
 		completionQuota = float64(textRequest.MaxTokens) * ratio * completionRatio
 	}
 
+	if promptTokens > 0 && promptRate > ratio {
+		// The buffer is still a normal-rate allowance, not actual cacheable input.
+		promptQuota = float64(config.PreConsumedQuota)*ratio + float64(promptTokens)*promptRate
+		return roundFlatCacheAdmissionCost(promptQuota + completionQuota)
+	}
 	return int64(promptQuota + completionQuota)
+}
+
+// roundFlatCacheAdmissionCost rounds a premium hold up like usage settlement.
+// A negative result means the quote cannot be safely represented as quota.
+func roundFlatCacheAdmissionCost(cost float64) int64 {
+	rounded := math.Ceil(cost)
+	if math.IsNaN(rounded) || rounded < 0 || rounded >= float64(math.MaxInt64) {
+		return -1
+	}
+	return int64(rounded)
 }
 
 // estimatePromptUsage computes the prompt-side usage used for quota reservation.
@@ -147,11 +171,19 @@ func estimatePromptUsage(c *gin.Context, meta *meta.Meta, textRequest *relaymode
 // estimateEmbeddingPromptUsage computes preflight embedding usage, preferring Google countTokens for Gemini-backed channels.
 // Parameters: c is the current request context, meta contains routing information, and textRequest is the validated embeddings payload.
 // Returns: the prompt usage snapshot or an API error when a safe estimate cannot be produced.
+// Non-text inputs the provider does not count before dispatch reserve a bounded
+// per-item allowance (quotautil.EmbeddingAdmissionUsage) priced by the same
+// modality rule as settlement; the items are also recorded for settlement.
 func estimateEmbeddingPromptUsage(c *gin.Context, meta *meta.Meta, textRequest *relaymodel.GeneralOpenAIRequest) (*relaymodel.Usage, *relaymodel.ErrorWithStatusCode) {
 	var (
 		usage  *relaymodel.Usage
 		bizErr *relaymodel.ErrorWithStatusCode
 	)
+	measured := meta.APIType == apitype.Gemini || meta.APIType == apitype.VertexAI
+	summary, err := summarizeEmbeddingInput(textRequest.Input, textRequest.Model, !measured)
+	if err != nil {
+		return nil, openai.ErrorWrapper(err, "invalid_embedding_input", http.StatusBadRequest)
+	}
 
 	switch meta.APIType {
 	case apitype.Gemini:
@@ -160,23 +192,26 @@ func estimateEmbeddingPromptUsage(c *gin.Context, meta *meta.Meta, textRequest *
 		usage, _, bizErr = vertexaiadaptor.EstimateGeminiEmbeddingPromptUsage(c, meta, textRequest)
 	default:
 		promptTokens := getPromptTokens(gmw.Ctx(c), textRequest, meta.Mode)
-		usage = &relaymodel.Usage{
-			PromptTokens: promptTokens,
-			TotalTokens:  promptTokens,
-		}
+		usage = quotautil.EmbeddingAdmissionUsage(promptTokens+summary.textTokens, &summary.media)
 	}
 	if bizErr != nil {
 		return nil, bizErr
 	}
-	if usage != nil && usage.PromptTokensDetails != nil {
+	if measured && usage != nil && usage.PromptTokensDetails != nil {
 		c.Set(ctxkey.EmbeddingPromptTokensDetails, usage.PromptTokensDetails)
 	}
+	if usage != nil && usage.EmbeddingMedia == nil && !summary.media.Empty() {
+		media := summary.media
+		media.Measured = measured
+		usage.EmbeddingMedia = &media
+	}
+	storeEmbeddingInputMedia(c, &summary.media)
 	return usage, nil
 }
 
 // estimatePreConsumedQuota derives the quota reservation amount before dispatching the upstream request.
 // Parameters: textRequest is the validated payload, promptUsage is the preflight prompt usage, pricing arguments resolve effective rates, and meta identifies the request mode.
-// Returns: the quota amount to reserve before forwarding the request.
+// Returns: the quota amount to reserve before forwarding the request, or -1 when the request cannot be priced.
 func estimatePreConsumedQuota(
 	textRequest *relaymodel.GeneralOpenAIRequest,
 	promptUsage *relaymodel.Usage,
@@ -189,6 +224,31 @@ func estimatePreConsumedQuota(
 	meta *meta.Meta,
 	providerPayload ...any,
 ) int64 {
+	quote, _, err := estimatePreConsumedQuotaWithCachePolicy(textRequest, promptUsage, modelRatio, completionRatio,
+		channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta, providerPayload...)
+	if err != nil {
+		return -1
+	}
+	return quote
+}
+
+// estimatePreConsumedQuotaWithCachePolicy is estimatePreConsumedQuota that also
+// returns the complete prompt-cache admission decision the dispatch must apply.
+// Parameters match estimatePreConsumedQuota. Returns: the quote (-1 for an
+// unpriceable request), the cache-write decision, and an admission refusal
+// error that callers surface to the client.
+func estimatePreConsumedQuotaWithCachePolicy(
+	textRequest *relaymodel.GeneralOpenAIRequest,
+	promptUsage *relaymodel.Usage,
+	modelRatio float64,
+	completionRatio float64,
+	channelModelRatio map[string]float64,
+	groupRatio float64,
+	channelModelConfigs map[string]model.ModelConfigLocal,
+	channelCompletionRatio map[string]float64,
+	meta *meta.Meta,
+	providerPayload ...any,
+) (int64, promptCacheAdmission, error) {
 	// A generation is priced once regardless of token estimates or receipts.
 	// Admission rejects unresolved contracts before this estimate can authorize work.
 	if meta != nil {
@@ -198,7 +258,7 @@ func estimatePreConsumedQuota(
 			result := quotautil.Compute(quotautil.ComputeInput{Usage: &relaymodel.Usage{},
 				ModelName: textRequest.Model, GroupRatio: groupRatio, ChannelModelConfigs: channelModelConfigs,
 				PricingAdaptor: provider, RequestTime: meta.StartTime})
-			return result.TotalQuota
+			return result.TotalQuota, promptCacheAdmission{}, nil
 		}
 	}
 	promptTokens := 0
@@ -207,7 +267,7 @@ func estimatePreConsumedQuota(
 	}
 
 	if meta != nil && meta.Mode == relaymode.Embeddings && promptUsage != nil {
-		computeResult := quotautil.Compute(quotautil.ComputeInput{
+		return quotautil.EstimateEmbeddingAdmission(quotautil.ComputeInput{
 			Usage:                  promptUsage,
 			ModelName:              textRequest.Model,
 			ModelRatio:             modelRatio,
@@ -217,14 +277,16 @@ func estimatePreConsumedQuota(
 			ChannelCompletionRatio: channelCompletionRatio,
 			PricingAdaptor:         resolvePricingAdaptor(meta),
 			RequestTime:            meta.StartTime,
-		})
-		bufferQuota := int64(float64(config.PreConsumedQuota) * modelRatio * groupRatio)
-		return computeResult.TotalQuota + bufferQuota
+		}, config.PreConsumedQuota), promptCacheAdmission{}, nil
 	}
 
+	normalInputRate := modelRatio * groupRatio
+	promptInputRate := normalInputRate
 	if meta != nil {
 		cfg, _ := pricing.ResolveModelConfigRatioOnly(textRequest.Model, channelModelConfigs, resolvePricingAdaptor(meta), meta.StartTime)
-		if len(cfg.Tiers) > 0 {
+		promptInputRate = quotautil.FlatAdmissionPromptRate(normalInputRate, groupRatio, cfg)
+		contract := promptCacheContractFor(meta, textRequest.Model)
+		if contract.completeAdmission(cfg) {
 			maxOutput := textRequest.MaxTokens
 			if textRequest.MaxCompletionTokens != nil && *textRequest.MaxCompletionTokens > 0 {
 				maxOutput = *textRequest.MaxCompletionTokens
@@ -237,33 +299,36 @@ func estimatePreConsumedQuota(
 			if len(providerPayload) > 0 {
 				payload = providerPayload[0]
 			}
-			write5m, write1h, cacheErr := tierAdmissionCacheWrites(payload)
+			cache, cacheErr := decideTierAdmissionCacheWrites(meta, textRequest.Model, payload, promptTokens, channelModelConfigs, resolvePricingAdaptor(meta))
 			if cacheErr != nil {
-				return -1
+				return -1, promptCacheAdmission{}, errors.Wrap(cacheErr, "inspect tiered chat cache controls")
 			}
 			quote, applies, err := quotautil.EstimateTierAdmission(quotautil.ComputeInput{
 				Usage: promptUsage, ModelName: textRequest.Model, ModelRatio: modelRatio,
 				ChannelModelRatio: channelModelRatio, GroupRatio: groupRatio,
 				ChannelModelConfigs: channelModelConfigs, ChannelCompletionRatio: channelCompletionRatio,
 				PricingAdaptor: resolvePricingAdaptor(meta), RequestTime: meta.StartTime,
-			}, maxOutput, config.PreConsumedQuota, quotautil.AdmissionOptions{CacheWrite5m: write5m, CacheWrite1h: write1h, OutputCount: count})
+			}, maxOutput, config.PreConsumedQuota, contract.admissionOptions(cache.write5m, cache.write1h, count))
 			if applies {
 				if err != nil {
-					return -1
+					return -1, promptCacheAdmission{}, nil
 				}
-				return quote
+				return quote, cache, nil
 			}
 		}
 	}
-	quote := getPreConsumedQuota(textRequest, promptTokens, modelRatio*groupRatio, completionRatio)
+	quote := getPreConsumedQuota(textRequest, promptTokens, normalInputRate, promptInputRate, completionRatio)
+	if quote < 0 && promptInputRate > normalInputRate {
+		return 0, promptCacheAdmission{}, errors.New("flat cache admission quote exceeds quota range")
+	}
 	if !isNativeGoogleChannel(meta) {
-		return quote
+		return quote, promptCacheAdmission{}, nil
 	}
 	return withMediaPromptQuota(quote, quotautil.ComputeInput{
 		Usage: promptUsage, ModelName: textRequest.Model, ModelRatio: modelRatio,
 		ChannelModelRatio: channelModelRatio, GroupRatio: groupRatio, ChannelModelConfigs: channelModelConfigs,
 		ChannelCompletionRatio: channelCompletionRatio, PricingAdaptor: resolvePricingAdaptor(meta), RequestTime: meta.StartTime,
-	})
+	}), promptCacheAdmission{}, nil
 }
 
 // preConsumeQuota reserves quota before the upstream request is sent. It returns
@@ -284,7 +349,17 @@ func preConsumeQuota(
 	if meta.ChannelType == channeltype.Jina {
 		return preConsumeJinaQuota(c, meta)
 	}
-	quote := estimatePreConsumedQuota(textRequest, promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta, tierAdmissionPreparedPayload(c, textRequest))
+	quote, cache, cacheErr := estimatePreConsumedQuotaWithCachePolicy(textRequest, promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta, tierAdmissionPreparedPayload(c, textRequest))
+	if cacheErr != nil {
+		openai.SetPromptCacheExplicitPin(c, meta, false)
+		if apiErr, ok := unbillableRequestControlError(cacheErr); ok {
+			return 0, apiErr
+		}
+		return 0, openai.ErrorWrapper(cacheErr, "invalid_request_quota", http.StatusBadRequest)
+	}
+	if err := recordPromptCacheAdmission(c, meta, cache); err != nil {
+		return 0, openai.ErrorWrapper(err, "invalid_request_quota", http.StatusBadRequest)
+	}
 	if quote >= 0 {
 		quote = saturatingQuotaAdd(quote, tooling.ConservativeDeepSeekToolQuota(c))
 		// Server tools the Responses fallback forwards (Claude web search)
@@ -349,9 +424,11 @@ func postConsumeQuota(ctx context.Context,
 		RequestTime:            meta.StartTime,
 	})
 	retainUnpricedUsage(ctx, usage, computeResult)
+	usage.BillingUpperBoundReason = computeResult.UpperBoundReason
 
 	quota = exactJinaUsageQuota(ctx, meta, usage, computeResult.TotalQuota, preConsumedQuota+incrementallyCharged,
-		computeResult.UsedModelRatio, computeResult.UsedCompletionRatio, groupRatio)
+		computeResult.UsedModelRatio, computeResult.UsedCompletionRatio, groupRatio,
+		resolveJinaEmbeddingBlock(meta, textRequest.Model, channelModelConfigs))
 	if !hasBillableUsage(usage) {
 		quota = 0
 	}
@@ -376,7 +453,7 @@ func postConsumeQuota(ctx context.Context,
 	traceId := billingID.traceID
 	if meta.TokenId > 0 && meta.UserId > 0 && meta.ChannelId > 0 {
 		toolSummary := billingID.toolSummary
-		metadata := billingEstimateMetadata(model.AppendCacheWriteTokensMetadata(nil, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens), usage.BillingEstimateReason)
+		metadata := UpperBoundMetadata(reportedCostFloorMetadata(billingEstimateMetadata(model.AppendCacheWriteTokensMetadata(nil, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens), usage.BillingEstimateReason), usage, computeResult), usage.BillingUpperBoundReason)
 
 		billing.PostConsumeQuotaDetailed(billing.QuotaConsumeDetail{
 			Ctx:                ctx,
@@ -407,7 +484,7 @@ func postConsumeQuota(ctx context.Context,
 			RequestId:          requestId,
 			TraceId:            traceId,
 			ProvisionalLogId:   provisionalLogId,
-			UserAPIFormat:      resolveUserAPIFormat(meta.Mode),
+			UserAPIFormat:      resolveMetaUserAPIFormat(meta),
 			UpstreamAPIFormat:  apitype.String(meta.APIType),
 			UpstreamEndpoint:   meta.UpstreamRequestURL,
 			ToolUsageSummary:   toolSummary,
@@ -423,6 +500,21 @@ func postConsumeQuota(ctx context.Context,
 	}
 
 	return quota
+}
+
+// resolveMetaUserAPIFormat returns the API format the client actually used.
+// A Responses client served through the Chat Completions fallback runs with
+// meta.Mode switched to ChatCompletions, so the fallback flag takes precedence.
+// Parameter m is the attempt metadata and may be nil. It returns the
+// snake_case format name, or "" when unknown.
+func resolveMetaUserAPIFormat(m *meta.Meta) string {
+	if m == nil {
+		return ""
+	}
+	if m.ResponseAPIFallback {
+		return resolveUserAPIFormat(relaymode.ResponseAPI)
+	}
+	return resolveUserAPIFormat(m.Mode)
 }
 
 // resolveUserAPIFormat returns the snake_case user-facing API format name for the given relay mode.

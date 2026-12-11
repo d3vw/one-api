@@ -5,8 +5,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/Laisky/one-api/relay/adaptor"
 	"github.com/Laisky/one-api/relay/adaptor/anthropic"
 	"github.com/Laisky/one-api/relay/adaptor/openai"
+	"github.com/Laisky/one-api/relay/channeltype"
 	"github.com/Laisky/one-api/relay/meta"
 )
 
@@ -25,8 +27,15 @@ func TestPricingCatalogsAreDisjoint(t *testing.T) {
 
 	a := &Adaptor{}
 	merged := a.GetDefaultModelPricing()
-	require.Equal(t, len(openai.ModelRatios)+len(anthropic.ModelRatios), len(merged),
-		"merged pricing size must equal the sum of both catalogs — a smaller size means a key collision dropped an entry")
+	// These native additions have no independently verified numeric Foundry
+	// tariff. Their deliberate exclusion must not mask any other lost entry.
+	excluded := []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-cyber", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"}
+	for _, name := range excluded {
+		require.Contains(t, openai.ModelRatios, name)
+		require.NotContains(t, merged, name)
+	}
+	require.Equal(t, len(openai.ModelRatios)+len(anthropic.ModelRatios)-len(excluded), len(merged),
+		"merged pricing must retain both catalogs except the explicitly unverified host tariffs")
 }
 
 // TestEveryAdvertisedModelBillsAtItsFamilyRate quantifies billing correctness for
@@ -90,5 +99,36 @@ func TestFoundryClaudeModelsHaveRealAnthropicPricing(t *testing.T) {
 			"Foundry Claude model %q input ratio must match the Anthropic catalog", name)
 		require.Equalf(t, antCfg.CompletionRatio, mergedCfg.CompletionRatio,
 			"Foundry Claude model %q completion ratio must match the Anthropic catalog", name)
+	}
+}
+
+// TestGlobalFallbackPricingIsTheFoundryCatalog verifies an Azure adaptor, bound
+// or not, contributes its own Foundry catalog to the global fallback layer
+// rather than the embedded OpenAI adaptor's native catalog: no native-only IDs,
+// no native GPT-5.6 Sol schedule, and the Foundry Claude models included.
+// Parameter t reports a leaked native tariff.
+func TestGlobalFallbackPricingIsTheFoundryCatalog(t *testing.T) {
+	t.Parallel()
+
+	bound := &Adaptor{}
+	bound.Init(&meta.Meta{ChannelType: channeltype.Azure})
+	for _, provider := range []*Adaptor{{}, bound} {
+		contribution := adaptor.GlobalFallbackPricing(provider)
+		require.Equal(t, provider.GetDefaultModelPricing(), contribution)
+		for name := range contribution {
+			require.False(t, openai.IsNativeOnlyModel(name), "%s is native-only", name)
+		}
+		for _, name := range []string{"gpt-5.6-sol", "gpt-5.6"} {
+			require.Contains(t, contribution, name)
+			require.Empty(t, contribution[name].TimeWindows, "%s must not carry native OpenAI's schedule", name)
+		}
+		hasClaude := false
+		for name := range contribution {
+			if meta.IsClaudeModelName(name) {
+				hasClaude = true
+				break
+			}
+		}
+		require.True(t, hasClaude, "the Foundry Claude models are part of the contribution")
 	}
 }

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/Laisky/zap/zapcore"
 	"github.com/Laisky/zap/zaptest/observer"
@@ -51,6 +51,7 @@ func TestOCRReadFailureIsReturnedOnce(t *testing.T) {
 			logger := base.WithOptions(zap.WrapCore(func(zapcore.Core) zapcore.Core { return core }))
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/paas/v4/layout_parsing", nil)
 			gmw.SetLogger(c, logger)
 			fault := stderrors.New("private transport error")
 			body := &trackedOCRFaultBody{Reader: strings.NewReader(tc.body), fault: fault}

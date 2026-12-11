@@ -7,12 +7,11 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
 	"github.com/Laisky/one-api/common"
-	"github.com/Laisky/one-api/common/config"
 	"github.com/Laisky/one-api/common/ctxkey"
 	"github.com/Laisky/one-api/common/helper"
 	commonsse "github.com/Laisky/one-api/common/sse"
@@ -38,6 +37,28 @@ func stopReasonCohere2OpenAI(reason *string) string {
 	}
 }
 
+// legacyNorthModelIDs maps historical gateway spellings of Cohere North models,
+// which administrators may still reference in channel model mappings, to the
+// model IDs Cohere publishes. Both spellings share one catalog configuration,
+// so billing (keyed by the mapped name) is unchanged by the rewrite.
+var legacyNorthModelIDs = map[string]string{
+	"north-mini-code-1-0":       "north-mini-code-1.0",
+	"north-small-translate-1-0": "north-small-translate-1.0",
+}
+
+// upstreamModelID returns the model ID Cohere expects on the wire for modelID.
+// Parameter modelID is the mapped gateway model name. It returns the published
+// dotted ID for a retained legacy North spelling and modelID unchanged otherwise.
+func upstreamModelID(modelID string) string {
+	if canonical, ok := legacyNorthModelIDs[modelID]; ok {
+		return canonical
+	}
+	return modelID
+}
+
+// ConvertRequest converts a Chat request into Cohere's native v1 chat payload.
+// Parameter textRequest is the mapped request (its Model is the gateway name).
+// It returns the payload whose model is the provider's published model ID.
 func ConvertRequest(textRequest model.GeneralOpenAIRequest) *Request {
 	cohereRequest := Request{
 		Model:            textRequest.Model,
@@ -52,7 +73,7 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *Request {
 		Seed:             int(textRequest.Seed),
 	}
 	if cohereRequest.MaxTokens == 0 {
-		cohereRequest.MaxTokens = config.DefaultMaxToken
+		cohereRequest.MaxTokens = textRequest.FallbackMaxTokens()
 	}
 	if cohereRequest.Model == "" {
 		cohereRequest.Model = "command-r"
@@ -61,6 +82,7 @@ func ConvertRequest(textRequest model.GeneralOpenAIRequest) *Request {
 		cohereRequest.Model = strings.TrimSuffix(cohereRequest.Model, "-internet")
 		cohereRequest.Connectors = append(cohereRequest.Connectors, WebSearchConnector)
 	}
+	cohereRequest.Model = upstreamModelID(cohereRequest.Model)
 	for _, message := range textRequest.Messages {
 		if message.Role == "user" {
 			cohereRequest.Message = message.StringContent()
@@ -149,6 +171,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 	var usage model.Usage
 
 	var streamErr error
+	providerEnded := false
 	for {
 		line, err := lineReader.Next()
 		if err != nil {
@@ -167,6 +190,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 				continue
 			}
 
+			providerEnded = providerEnded || cohereResponse.EventType == "stream-end"
 			response, meta := StreamResponseCohere2OpenAI(&cohereResponse)
 			if meta != nil {
 				usage.PromptTokens += meta.Meta.Tokens.InputTokens
@@ -197,6 +221,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 			continue
 		}
 
+		providerEnded = providerEnded || cohereResponse.EventType == "stream-end"
 		response, meta := StreamResponseCohere2OpenAI(&cohereResponse)
 		if meta != nil {
 			usage.PromptTokens += meta.Meta.Tokens.InputTokens
@@ -219,6 +244,11 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 
 	if streamErr != nil {
 		lg.Error("error reading stream", zap.Error(streamErr))
+	}
+	// A read error or EOF before the provider's end event is an interruption;
+	// report it so a Claude client never sees the stream as complete.
+	if streamErr != nil || !providerEnded {
+		openai_compatible.MarkStreamInterrupted(c)
 	}
 
 	openai_compatible.FinalizeStreamWithBridge(c, &usage)
@@ -246,16 +276,10 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 		return openai.ErrorWrapper(errors.WithStack(err), "unmarshal_response_body_failed", http.StatusInternalServerError), nil
 	}
 	if cohereResponse.ResponseID == "" {
-		return &model.ErrorWithStatusCode{
-			Error: model.Error{
-				Message:  cohereResponse.Message,
-				Type:     model.ErrorType(cohereResponse.Message),
-				Param:    "",
-				Code:     resp.StatusCode,
-				RawError: errors.New(cohereResponse.Message),
-			},
-			StatusCode: resp.StatusCode,
-		}, nil
+		// Cohere's answer carries no response: its message describes the
+		// provider's failure, so the error is provider-marked.
+		return model.NewUpstreamError(resp.StatusCode, cohereResponse.Message,
+			model.ErrorType(cohereResponse.Message), resp.StatusCode), nil
 	}
 	fullTextResponse := ResponseCohere2OpenAI(c, &cohereResponse)
 	fullTextResponse.Model = modelName

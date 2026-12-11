@@ -30,6 +30,7 @@
     - [Model Pricing Structure](#model-pricing-structure)
       - [Tier Resolution Engine](#tier-resolution-engine)
       - [Multimedia Pricing Merge Path](#multimedia-pricing-merge-path)
+      - [Realtime (Live) Modality Rates](#realtime-live-modality-rates)
     - [Global Pricing System](#global-pricing-system)
       - [Architecture](#architecture)
       - [Configuration](#configuration)
@@ -44,6 +45,7 @@
       - [Key Functions](#key-functions-2)
     - [Post-consumption Phase](#post-consumption-phase)
       - [Key Functions](#key-functions-3)
+    - [Paid Upstream Error Receipts](#paid-upstream-error-receipts)
     - [Provisional Request Cost Reconciliation (2025-09)](#provisional-request-cost-reconciliation-2025-09)
     - [Streaming Incremental Billing (2025-09)](#streaming-incremental-billing-2025-09)
     - [Quota Calculation](#quota-calculation)
@@ -278,13 +280,13 @@ graph TD
 - `relay/pricing/global.go` - Global pricing manager and four-layer pricing logic
 - `relay/billing/ratio/model.go` - Audio/video pricing constants and legacy compatibility functions
 - `relay/adaptor/interface.go` - Adapter pricing interface
-- `relay/adaptor/*/constants.go` - Adapter-specific pricing implementations (25+ adapters)
+- `relay/adaptor/*/models.go` - Adapter-specific pricing implementations (25+ adapters)
 - `model/channel.go` - Channel-specific pricing storage
 - `controller/channel.go` - Channel pricing API endpoints
 
 ### 3. Adapter System
 
-All channel adapters now use a unified, centralized pricing logic. As of July 2025, 25+ major adapters import and use a shared `ModelRatios` constant from their respective `constants.go` or subadaptor, eliminating local, hardcoded pricing maps and ensuring consistency across the system. **All pricing, quota, and billing calculations are standardized to use "per 1M tokens" (1 million tokens) as the pricing unit. All user-facing documentation and UI must use this unit.**
+All channel adapters now use a unified, centralized pricing logic. As of July 2025, 25+ major adapters import and use a shared `ModelRatios` constant from their respective `models.go` or subadaptor, eliminating local, hardcoded pricing maps and ensuring consistency across the system. **All pricing, quota, and billing calculations are standardized to use "per 1M tokens" (1 million tokens) as the pricing unit. All user-facing documentation and UI must use this unit.**
 
 **All adapters must use the shared `ModelRatios` map as the single source of truth for model pricing. Local pricing maps are deprecated.**
 
@@ -459,6 +461,37 @@ The system uses a **comprehensive four-layer pricing hierarchy** to handle custo
 
 This four-layer approach ensures that custom channels with common models can automatically receive appropriate pricing even when the channel adapter doesn't have specific pricing for those models. The global pricing system merges pricing from 13 major adapters to provide comprehensive fallback coverage.
 
+#### Effective tariff precedence
+
+The effective tariff of a request is resolved once, at request start, for the mapped model: channel `model_configs` → adaptor (provider) defaults → global pricing → final default.
+
+- **An explicit channel entry wins, including a stale one.** Updating a provider default in code does not change what a channel bills while its `model_configs` carries an entry for that model; the historical price stays effective until the operator edits or removes the entry.
+- **An omitted `ratio` inherits the provider's price schedule as a unit:** an entry whose `ratio` is 0 inherits the provider's base ratio together with its tiers (unless the entry defines its own) and its time windows (unless the entry defines its own); see Tier Resolution Engine. An entry that sets `ratio` is an explicit operator schedule and inherits nothing beyond an omitted `completion_ratio`, which falls back to the provider value. Cache prices do not inherit: an entry without `cached_input_ratio` bills cached input at the entry's own input price (a negative value makes it free), also inside inherited tiers and windows, so an override drops the provider's cache discount unless it sets one. Exception: strict GPT Image 2.5/2.6 settlement on native OpenAI keeps the catalog cached-text price ($1.25/M) for an entry without `cached_input_ratio`, even when its `ratio` changes the uncached text price; operator-priced hosts (Azure, AIProxy for the 2.6 IDs) follow the general rule (see `docs/usage/openai-image25-billing.md`).
+- **Admission and settlement use the same tariff.** The reservation (prompt estimate, plus `PreConsumedQuota` on the Chat Completions and Responses-to-Chat paths, plus `max_tokens` at the completion price), the final receipt charge and the reconciled `user_request_costs` row all use the resolved tariff. A provider that reports no usage, such as the AIProxy library API, settles at the reservation priced at that tariff.
+- **Operator-only exception:** for models covered by `OperatorTariffPolicy` (below), only the channel entry can price the model; the lower layers are never consulted.
+
+`relay/controller/effective_tariff_precedence_test.go` proves these rules end to end on Azure and native OpenAI channels for Chat Completions, Claude Messages and Responses clients, checking the balance, consume log and request cost against hand-computed charges.
+
+#### Operator-only tariffs
+
+A model name is not a pricing identity: a host can serve a model without a provider-qualified tariff for it (for example, the native-only OpenAI IDs `gpt-6-cyber` and `gpt-image-2.6-*` on Azure AI Foundry or the AIProxy library, Claude 5.2 and Gemini 4 Argon Cyber on Vertex AI, or legacy/trial slugs on xAI, Groq and Ali). An adaptor declares such models through `adaptor.OperatorTariffPolicy` (`RequiresOperatorTariff(model)`), and the system enforces the declaration at both boundaries:
+
+- **Resolution:** every tariff resolver (`ResolveModelConfig`, `ResolveModelConfigRatioOnly`, `ResolveAudioPricing`, `ResolveImagePricing`, `GetVideoPricingWithThreeLayers`, `GetModelRatioWithThreeLayers`, `GetCompletionRatioWithThreeLayers`, `ResolveEffectivePricingForUsage`) consults only layer 1 for a declared model, so neither the adaptor's defaults nor another provider's global tariff can price it. Non-tariff limits such as context length and maximum output tokens remain available through `pricing.ResolveModelMetadata`, which admission uses for conservative output and context bounds.
+- **Dispatch:** the adaptor implements `adaptor.RequestPricingValidator` and calls `pricing.ValidateOperatorTariff`, so `DoRequestHelper` rejects the request before any upstream contact unless the channel's `model_configs` carries a complete positive input and output tariff for the mapped model. `test/adaptor_pricing_wiring_test.go` proves this for every advertised declared model and fails if a provider declares the policy without the validator.
+- **Refusal contract:** every caller runs the validator through `adaptor.ValidateRequestPricing` (REST dispatch in `DoRequestHelper`, and Claude Messages local admission before any reservation). A missing or incomplete tariff matches `adaptor.ErrRequestPricingNotConfigured` (`adaptor.IsRequestPricingNotConfigured`): validators mark only tariff refusals (`adaptor.RequestPricingNotConfigured`); other refusals, such as Groq's retired-model refusal or missing request metadata, keep their own semantics (Claude Messages: 400 `invalid_model_pricing`). A tariff refusal is a one-api configuration fault, never a client error: it never counts against channel health, and like a REST transport mismatch it is a local refusal that consumes no paid retry slot (`isLocalDispatchRefusal` in `controller/relay.go`), so the retry loop walks on to a priced candidate. If a provider was actually tried, the client sees that provider's failure; when every candidate refused, it receives HTTP 503 with code `model_pricing_not_configured` — the same contract as image requests' `image_billing_not_configured` — instead of a generic 500 `do_request_failed`. `controller/operator_tariff_relay_status_test.go` drives the real relay loop for Chat Completions and Claude Messages clients through the all-unpriced, fail-over, retry-budget, real-error-precedence and transport-failure (still 500) cases; before this contract a Claude Messages client got a terminal 400 even when a priced channel was available.
+- **Pre-save warning:** the Modern channel editor posts the draft (`type`, comma-separated `models`, and the `model_mapping`/`model_configs` JSON text, encoded like the save payload) to the admin route `POST /api/channel/pricing-readiness` (`controller.CheckChannelPricingReadiness`). `relaycontroller.EvaluateChannelPricingReadiness` resolves the admission adaptor and runs, per Supported Model after Model Mapping, the admission validators themselves: the strict GPT Image reservation check (`image_price_per_image_usd`, reported only when the model has neither a positive `image.price_per_image_usd` nor an image-output token price to derive the calculator default from), `pricing.ValidateExplicitTokenTariffConfigs` (the request-free core of `RequireExplicitTokenPricing`, `token_tariff`), the provider's `pricing.OperatorTariffSupplementValidator` such as Vertex's cache prices (`tariff_supplement`), and `quota.ValidateRealtimeModelPricing` for Live-only Google models (`live_tariff`). The response is `{"success":true,"data":{"gaps":[{"model","upstream_model","requirement","message"}]}}`; bad or oversized drafts get HTTP 400. The editor shows the gaps in its save-warning dialog as confirm-to-save-anyway and fails open (no warning, a string-only console message) when the check errors. `relay/controller/channel_pricing_readiness_test.go` proves the verdict matches `adaptor.ValidateRequestPricing` for every shipped catalog, and `channel_pricing_readiness_image_test.go` matches it against `RelayImageHelper`.
+
+Native-only OpenAI IDs are listed once, in `openai.IsNativeOnlyModel`; hosts that inherit OpenAI's catalog derive their discovery and pricing from `openai.InheritedModelRatios()`/`InheritedModelList()` instead of maintaining their own exclusion lists.
+
+GPT Image 2.6 generations on these hosts need no `image.price_per_image_usd`: once the channel sets `ratio` and `completion_ratio`, the per-image reservation and fallback charge default to OpenAI's calculator estimate priced at the channel's output-token price (see `docs/usage/openai-image25-billing.md`). A positive `image.price_per_image_usd` remains an optional override. Without channel token prices the request is still refused with `503 image_billing_not_configured`. The readiness check then reports both `token_tariff` and `image_price_per_image_usd` only when the channel also sets neither a positive `image.price_per_image_usd` nor a megapixel tariff; with either one it reports `token_tariff` alone. A usable receipt settles at the channel's token prices. The AIProxy library has no image endpoint, so the distributor never routes image requests to it.
+
+End-to-end coverage, with a fake provider and the SQLite ledger:
+
+- `relay/controller/operator_tariff_effective_pricing_test.go`: `gpt-6-cyber` on Azure and the AIProxy library, for Chat Completions, Claude Messages and Responses clients.
+- `relay/controller/operator_tariff_image_test.go`: GPT Image 2.6.
+
+Both prove that an unpriced channel is refused with zero upstream calls and a full refund, and that a priced channel is dispatched once and charged exactly the operator tariff.
+
 ### Pricing Constants
 
 ```go
@@ -514,7 +547,7 @@ type ModelRatioTier struct {
 
 - **Tiered pricing**: Adapters can attach sorted `tiers` to alter input, completion, and cache-write prices once a request crosses input and optional output token thresholds. `pricing.ResolveEffectivePricingForUsage()` applies both dimensions at runtime and records which thresholds were selected for observability.
 - **Cache-aware pricing**: `CachedInputRatio`, `CacheWrite5mRatio`, and `CacheWrite1hRatio` let adapters express Anthropic-style prompt caching economics. Negative values mark a bucket as free; zero means “inherit the base ratio.”
-- **Time-of-day pricing**: `time_windows` attach ordered wall-clock overlays to a model config. The resolver selects the first window matching `meta.StartTime`, deep-merges its sparse pricing overlay, clears `TimeWindows`, and then applies tiers. Windows use explicit IANA timezones, support daylight-saving changes through local wall-clock conversion, midnight-crossing ranges, optional weekday filters, and optional local-date bounds.
+- **Time-of-day pricing**: `time_windows` attach ordered wall-clock overlays to a model config. The resolver selects the first window matching `meta.StartTime`, deep-merges its sparse pricing overlay, clears `TimeWindows`, and then applies tiers. The public price surfaces quote the same merge at display time (`pricing.ApplyTimeWindowOverlay`): `/api/models/display` top-level prices are the active window's tariff while one matches, each window carries its complete `effective_pricing`, and the base schedule is published as `inactive_base_pricing` only while a window replaces it; `/openrouter/v1/models` lists the tariff in effect at listing time. Coverage: `controller/model_display_window_parity_test.go`, `controller/model_display_effective_schedule_test.go`. Windows use explicit IANA timezones, support daylight-saving changes through local wall-clock conversion, midnight-crossing ranges, optional weekday filters, and optional local-date bounds.
 - **Max token policy**: `MaxTokens` carries per-model token ceilings so controllers can clamp `max_tokens` before dispatching upstream.
 - **Multimedia metadata**: `Video`, `Audio`, and `Image` pointers hold secondary pricing dimensions (per-second, per-minute, or per-image tables) alongside text token billing. These blobs travel through the three-layer resolver so channel overrides, adapter defaults, and global fallbacks stay consistent across media types.
 - **Capability metadata**: `ContextLength`, `MaxOutputTokens`, `InputModalities`, `OutputModalities`, `SupportedFeatures`, `SupportedSamplingParameters`, `Quantization`, and `HuggingFaceID` describe the model surface so adaptors, request transformers, and the admin UI can advertise what each model actually accepts.
@@ -529,13 +562,50 @@ type ModelRatioTier struct {
 - Tier thresholds are inclusive (>=) and the resolver tracks the winning threshold for observability and debugging.
 - Optional tier fields inherit from the previous layer unless explicitly overridden, so you only configure what changes at that scale break.
 - If no adapter pricing exists, the resolver falls back to adapter-provided defaults (`GetModelRatio()` / `GetCompletionRatio()`) and, failing that, the final USD-per-million default.
+- **Channel tiers versus scalar ratio maps.** The channel scalar ratio maps are copied from `model_configs`, so a scalar equal to an entry's own non-zero `ratio` (or `completion_ratio`) is not a legacy flat override when the entry has `tiers` or `time_windows`: the entry's schedule prices the request. A scalar that differs from the entry stays a flat override and keeps precedence over the entry's tier input ratios.
+- **Provider schedules are inherited as a unit.** A channel entry that omits `ratio` inherits the provider's (or global layer's) schedule with its base ratio (`pricing.InheritProviderSchedule`, applied by `ResolveModelConfig` and `ResolveModelConfigRatioOnly` before the active window): the provider's tiers when the entry defines none, and the provider's time windows, with token-only overlays, when the entry defines none. So a metadata-only `gpt-5.5-pro` entry still bills a 300K-token prompt at the above-272K price, and a metadata-only Ali `deepseek-v4.1-flash-1017` entry bills the Beijing peak window. Inside an inherited tier or window a price the entry states is never undercut by the provider's (the higher applies); an omitted `completion_ratio` or cache-write price follows the provider, and an omitted `cached_input_ratio` bills at the tier's or window's input price, never at the provider's cache discount. The entry's base `ratio` decides: its own windows then overlay the inherited schedule as provider windows overlay the provider's, so an operator window that only reprices the base keeps the inherited tiers (the higher reading of an ambiguous charge). An entry that sets its own `ratio` never inherits. Request-free validators (nil provider, such as `ValidateExplicitTokenTariffConfigs`) and operator-tariff-only models never inherit. The model display renders the same inherited tiers and windows: `/api/models/display` resolves the channel entry with billing's own resolver (`pricing.ResolveChannelSchedule`, `resolveChannelEntry` without the window step) for the mapped model, falls back to the global catalog where billing does (`pricing.ResolveProviderLayerConfig`), and quotes non-strict GPT Image token receipts at the text bucket prices billing settles them with, so an alias shows its upstream model's entry and an entry keyed by the alias is ignored, as in billing. `controller/model_display_relay_parity_test.go` drives real relay charges against a fake upstream for every tariff kind and requires the display to quote each one. Coverage: `relay/pricing/provider_schedule_test.go`, `relay/quota/channel_tier_schedule_test.go`, `relay/controller/channel_tier_schedule_relay_test.go`, `controller/model_display_tier_parity_test.go`.
+
+- **Omitted cache-write prices follow the provider's write rule (2026-11).** A channel entry that omits `cache_write_5m_ratio` or `cache_write_1h_ratio` no longer bills those writes at the plain input price when the provider (or global) layer publishes a write price above its input price, as Anthropic does on Anthropic, Bedrock, Vertex and Azure Foundry (5-minute writes 1.25x input, 1-hour writes 2x). One rule in `pricing.resolveChannelEntry` (`relay/pricing/cache_write_inheritance.go`) fills the resolved entry, so settlement (`quota.Compute`), reservations (`quota.EstimateTierAdmission`) and the display (`pricing.ResolveChannelSchedule`) agree:
+  - An entry that omits `ratio` bills the provider's published base write prices, exactly as an inherited tier bills an omitted write price; inherited provider tiers and windows keep the provider's own write prices. An omitted `cached_input_ratio` still never inherits the provider's cache discount.
+  - An entry that sets its own input price bills an omitted write at that input price times the provider's write/input multiplier: its base `ratio`, each own tier `ratio`, each own window `ratio` and each own window tier `ratio`. A tier or overlay without a `ratio` keeps the earlier input and write prices. Before this rule nothing documented an explicit-ratio entry's write price: the formula below (`write5m_price = input_price` when unset) described the field's fallback, and the channel editor never asked for write prices except for operator-only Vertex Claude 5.2, so an entry that copied the provider's input price under-billed every write relative to the provider's charge.
+  - Per bucket, an entry that states any write price for it (base, tier, window or window tier) keeps its own write schedule unchanged, and a provider whose write price is at or below its input price (for example MiniMax highspeed or several OpenRouter Gemini caches) changes nothing.
+  - Who pays more: entries on models whose published write price exceeds input, that omit a write price, for receipts that report that write bucket. For Claude Sonnet 4.5 with 1,000 uncached, 3,000 cached, 1,500 5-minute and 500 1-hour written and 200 output tokens, a metadata-only entry now settles 11,813 quota instead of 10,500, and an entry `{"ratio": 1, "completion_ratio": 5}` 7,875 instead of 7,000. Nothing pays less.
+  - Exceptions: request-free validators (nil provider) and operator-tariff-only models never use the rule. For a model whose billing policy leaves a long-context write tier unpriced (GPT-6 Cyber above 272,000 input tokens), no own tier is ever priced (any tier write price would qualify every longer prompt, see `pricing.CacheWriteUnpriced`); only the base is, and only when the entry has no own windows and all its own tiers start in the unpriced range. A legacy flat scalar ratio that differs from the entry never bills an omitted write below its own input price (`quota.floorOmittedWritesAtFlatRatio`).
+  - Coverage: `controller/model_display_relay_parity_cachewrite_test.go` (real Claude Messages relay against a fake upstream, debit and display), `relay/pricing/cache_write_inheritance_test.go`, `relay/quota/cache_write_floor_test.go`.
 
 #### Multimedia Pricing Merge Path
 
-- `pricing.GetVideoPricingWithThreeLayers()` mirrors the token pricing hierarchy for video metadata: channel override → adapter → global fallback.
+- `pricing.GetVideoPricingWithThreeLayers()` mirrors the token pricing hierarchy for video metadata: channel override → adapter → global fallback. `/v1/videos` follows the same per-block rule as image pricing: a channel entry without a `video` block (only a scalar `ratio`, say) keeps the provider's per-second tariff instead of failing with `video_pricing_missing`, while a channel `video` block replaces it (`relay/controller/video_channel_fallback_test.go`).
+- **Rerank honors per-call tariffs by the video relay's per-call rule (2026-11).** `/v1/rerank` resolves its unit through `pricing.ResolvePerCallQuota`, which applies `ResolveVideoTariff`'s per-call precedence, the same per-call tariff `/api/models/display` renders: a channel `per_call` block replaces the provider's and is billed at its `usd_per_thousand_calls`; a channel scalar `ratio` on a provider per-call model (Cohere Rerank) keeps the per-call unit and is quota per call; an entry with neither (metadata only) keeps the provider's per-call tariff; any other rerank model bills its token ratio per prompt token. Cohere bills each measured search unit as one call. Before, an entry's `per_call` price was ignored (the resolved ratio was charged per call, so a `per_call` block on a token-priced DeepInfra reranker settled 1 quota per call instead of 2,500 at $5 per 1,000), and a Cohere entry with `ratio` or metadata only settled per token (40 input tokens times the per-search rate: 40,000 quota where the display quoted 2,000). Existing rerank channels whose model has no per-call tariff in any layer, and Cohere channels without an entry or with the documented `{"ratio": 1000, "per_call": {"usd_per_thousand_calls": 2}}` contract, bill bit-identically. An entry with `per_call` and a contradicting nonzero `ratio` now bills the `per_call` price, as video does. Jina refuses a `per_call` tariff before dispatch (`unsupported_jina_pricing`), unchanged. Coverage: `controller/model_display_relay_parity_rerank_test.go`.
+- Token billing (`ResolveModelConfigRatioOnly`) keeps a channel entry's `embedding` block, as it keeps the provider's: modality token ratios and per-unit embedding prices apply outside time windows too, not only inside one (`relay/quota/quota_channel_embedding_test.go`).
+- **Embedding blocks follow the schedule rule.** A channel entry with its own `embedding` block replaces the provider's wholesale. An entry that omits `ratio` and has no `embedding` block inherits the provider's (or global layer's) block with the rest of the schedule (`pricing.InheritProviderSchedule`), so a metadata-only entry such as `{"max_tokens": 4096}` still bills image and video embedding tokens at their modality prices instead of the text price; inherited provider windows carry their embedding overlay, and every input ratio the entry states (an own window's `ratio`, or the `ratio` of the own or window tier that applies to the request) floors the inherited modality prices while it applies, so no inherited modality bills below it; modality prices the entry states are kept. The floor rides on the tier as an embedding overlay (`ModelRatioTier.Embedding`) that tier selection merges (`EffectivePricing.Embedding`). The provider's own tiers, and tiers an entry inherits, bill the block as published. An entry that sets its own `ratio` keeps the operator's flat schedule and inherits no modality prices. `/api/models/display` renders the base block billing resolves (`pricing.ResolveChannelSchedule`), and each `tiers[]` row carries the complete block billing applies from that tier, floor included (`embedding_pricing`). Coverage: `relay/quota/channel_embedding_inheritance_test.go`, `relay/quota/channel_tier_embedding_floor_test.go`, `relay/pricing/provider_schedule_embedding_test.go`, `relay/pricing/provider_schedule_tier_embedding_test.go`, `relay/controller/embedding_tier_floor_relay_test.go`, `controller/model_display_billing_parity_test.go`.
+- **Multimodal embedding holds and unattributed tokens.** Admission classifies non-string embedding inputs without fetching media (`summarizeEmbeddingInput`: OpenAI `{"type":"image_url"}` parts, `{"image"}`/`{"video"}`/`{"audio"}`/`{"pdf"}` keys, Gemini `inline_data`/`file_data` by MIME type, grouped `content`/`parts`, and token-ID arrays as text tokens), refuses more than 4,096 non-text items, and reserves a bounded per-item allowance the provider did not count (image 16,384, video 81,920, audio and document 32,768 tokens; unclassified items the largest allowance at the highest price). The allowance is priced by the settlement rule (`quotautil.EmbeddingAdmissionUsage`/`EstimateEmbeddingAdmission`), topped up where a block prices a modality per unit, and the buffer uses the highest applicable modality ratio. Settlement shares one rule (`quotautil.PlanEmbeddingPrompt`): receipt tokens no modality bucket claims are billed at the highest price among text and the request's non-text modalities, and the consume log carries `billing_estimated`, `billing_estimate_reason=embedding_unattributed_tokens_at_highest_modality_price` and `billing_source=provider_tokens_upper_bound` (`Usage.BillingUpperBoundReason`, which unlike `BillingEstimateReason` does not retain the hold). Text-only requests reserve and settle exactly as before. The Ali (DashScope native) text-embedding converter refuses non-string input (400) instead of silently dropping it, and its `total_tokens` receipt now settles as prompt tokens rather than leaving every request at its reservation. Coverage: `relay/controller/embedding_media_billing_test.go`, `relay/controller/ali_embedding_billing_test.go`, `relay/quota/embedding_pricing_test.go`.
+- **Jina honours embedding blocks.** For Jina embeddings, the conservative full allowance is reserved at the highest token price settlement could apply (input ratio, block text and document prices, and the image price when images are sent), and receipts are priced by the same rule in checked decimal arithmetic: the v5-omni `prompt_tokens`/`image_tokens`/`audio_tokens`/`video_tokens` breakdown is attributed, and a receipt without one (v4, CLIP) bills an image request's tokens at the image price, flagged as above. A block that prices images in USD per image is refused for image requests (400 `unsupported_jina_pricing`) because Jina bills images in tokens. Jina configs without a block, rerank and OCR are unchanged. Coverage: `relay/controller/jina_embedding_block_billing_test.go`.
 - Audio and image configs piggy-back on the same `cloneModelConfig()` pathway, so all multimedia pricing features stay in sync when global pricing is rebuilt.
 - Controllers read these merged configs to compute per-second and per-image quotas (e.g., `relay/controller/video.go`, `relay/controller/image.go`) while still charging prompt tokens through the tiered resolver.
 - `VideoPricingConfig.ResolutionMultipliers`, `AudioPricingConfig.PromptTokensPerSecond`, and `ImagePricingConfig.QualitySizeMultipliers` let adapters express tiered pricing for 720p vs 4K renders, streaming vs transcription seconds, and HD vs SD images without duplicating models; those multipliers remain editable at the channel layer.
+
+#### Realtime (Live) Modality Rates
+
+Realtime receipts (OpenAI Realtime, Gemini Live, Vertex AI Live) are priced per modality in `relay/quota/realtime.go` and `relay/quota/gemini_live.go`. Every modality price is a ratio, so time windows and context tiers that change `ratio` move all of them together:
+
+| Receipt bucket | Channel `model_configs` key | Rate |
+| --- | --- | --- |
+| Text input / output | `ratio`, `completion_ratio` | `ratio`, `ratio × completion_ratio` |
+| Audio input / output | `audio.prompt_ratio`, `audio.completion_ratio` | `ratio × prompt_ratio`, audio input × `completion_ratio` |
+| Image and video input (Gemini Live) | `image.prompt_ratio` | `ratio × prompt_ratio` |
+| VIDEO output (Gemini Live avatar) | `video.output_token_ratio` | `ratio × output_token_ratio` |
+
+Vertex AI requires explicit Live rates. `ValidateRealtimeModelPricing` requires `completion_ratio`, both audio ratios and `image.prompt_ratio`. An entry with input `ratio` 0 is the free-model tariff only when it also carries the `audio` and `image` blocks; a metadata-only entry (for example `{"max_tokens": 4096}`) is refused before provider work and reported by the channel editor's `live_tariff` readiness check, because settlement would otherwise infer the upstream base ratio, and a zero catalog ratio (Imagen IDs on Vertex, for example) admitted unbilled sessions (`controller/gemini_live_metadata_entry_test.go`). It does not require `video.output_token_ratio`. When a receipt attributes response tokens to `VIDEO` and no layer sets the key, the tokens are charged with the unattributed output at the cheaper of text and audio output. The receipt is flagged unpriced (`video output` billing issue, `realtime_billing_complete=false`) rather than settled as exact. This was the only behaviour before the key existed. Example for Gemini 3.8 Live on Vertex (Non-global, [Vertex AI pricing](https://cloud.google.com/vertex-ai/generative-ai/pricing), checked 2026-11-18: text $0.75 in / $4.50 out, audio $3.00 / $12.00, video/image input $1.00, "Output: video (avatar)" $1.00 per 1M tokens):
+
+```json
+{"gemini-3.8-live": {"ratio": 0.375, "completion_ratio": 6,
+  "audio": {"prompt_ratio": 4, "completion_ratio": 4},
+  "image": {"prompt_ratio": 1.3333333333333333},
+  "video": {"output_token_ratio": 1.3333333333333333}}}
+```
+
+`video.output_token_ratio` is a realtime token rate, not a video-generation tariff. `VideoPricingConfig.HasData()` ignores it, so a Live model's `video` block never enables per-second video billing. It resolves through `pricing.ResolveRealtimeVideoOutputRatio` (channel override, then provider defaults and global catalog unless the provider declares an operator-only tariff), merges in `time_windows` overlays, and is ignored unless positive and finite. Only tokens the provider explicitly attributes to `VIDEO` use it; an unattributed remainder never does. Regression coverage: `relay/quota/realtime_video_output_tariff_test.go` and `controller/vertex_live_video_output_test.go`.
 
 ### Global Pricing System
 
@@ -587,6 +657,10 @@ var DefaultGlobalPricingAdapters = []int{
 #### Conflict Resolution
 
 When multiple adapters define pricing for the same model, the first adapter in the configuration list takes precedence. Conflicts are logged for transparency.
+
+#### Contributed catalog boundary
+
+The manager merges each adapter's contribution through `adaptor.GlobalFallbackPricing`, not `GetDefaultModelPricing`. An adapter whose own channel catalog holds first-party-only rules implements `adaptor.GlobalPricingContributor` to contribute a different catalog. Native OpenAI does so: an OpenAI channel (`channeltype.OpenAI`) bills GPT-5.6 Sol and its `gpt-5.6` alias with the December 2026 standard-rate schedule, while the global layer (and so every provider that prices those IDs only through it) keeps the unscheduled shared `openai.ModelRatios`. An OpenAI adaptor with no channel type bound also prices the shared catalog; only an explicit native binding selects first-party schedules. Coverage: `test/openai_sol_global_fallback_test.go`.
 
 ### Channel-specific Pricing
 
@@ -668,6 +742,75 @@ After request completion, final billing is calculated:
 - `PostConsumeQuota()` in `relay/billing/billing.go`
 - Usage logging and metrics recording
 
+### Paid Upstream Error Receipts
+
+A non-2xx provider response normally proves no completed work. An explicit 4xx answer means the provider rejected the request before inference (invalid body, authentication, permission, unknown model, conflict, payload size, unprocessable input, rate limit or request timeout), so its admission hold is refunded at once whether or not the relay retries (`recordUpstreamClientRejection`; Jina and Cohere keep their own documented rejection statuses). A 5xx answer is uncertain: the attempt keeps its retained hold, the retry loop refunds it before failing over (`ResetPerAttemptBillingForRetry`), and a terminal failure keeps it visibly (see below). A provider can, however, report billable work in an error body. Before deciding to refund or replay, the Chat Completions, native Responses, Responses-through-Chat, Claude Messages and MCP-round paths call `paidUpstreamErrorUsage`, which reads at most `adaptor.MaxPaidErrorReceiptBytes` (1 MiB) of the body, restores it for unchanged error rendering, and asks the serving adaptor's `adaptor.PaidErrorReceiptReader`:
+
+- **Native OpenAI and Azure OpenAI** (`openai.Adaptor`, `azure.Adaptor`) accept an explicit receipt only: a root `usage` object (Chat style or a Responses object) or a failed Responses envelope's `response.usage`, with at least one positive counter. OpenAI's documented error schema carries no usage, so this closes a possible rather than an observed window. Foundry Claude deployments and every other provider return nil.
+- **A receipt is settled, not refunded:** the attempt is billed exactly like a 2xx response with the same usage (tiers, cache, service tier and the GPT-6 Cyber pricing guard included) plus the web searches a failed Responses envelope lists, the client still receives the provider error, and `markResponseSettlement` vetoes a cross-channel replay. In an MCP tool loop the paid round's usage is retained by the loop.
+- **No receipt:** a 4xx is refunded; a 5xx keeps its retained hold (refunded on fail-over, published when terminal). Either way the error stays retryable.
+
+`relay/controller/paid_upstream_error_test.go` proves that a paid 500 settles exactly the charge of the same 2xx receipt for gpt-4o-mini and gpt-6-cyber on native OpenAI (Chat, Responses fallback, native Responses, Claude Messages) and gpt-4o-mini on Azure, and that a plain 500 keeps only the retained hold and stays retryable. `relay/controller/paid_upstream_error_matrix_test.go` extends this to HTTP 400, 429 and 500 with and without a receipt. It checks the user balance, token `remain_quota`, consume log, `user_request_costs` and the retry veto, plus Cyber receipt dimensions: a non-Standard tier and 12h writes stay unpriced estimates, and 30m writes bill at the $25/M write rate. The router-level suite `router/e2e_paid_error_test.go` drives the same matrix through the shipped router with a failing primary and a healthy secondary channel.
+
+### Oversized Receipts (2026-11)
+
+`relay/model.ResponseUsageAccumulator` observes provider bytes for billing without retaining a whole response: it keeps at most 2 MiB of a JSON body or of one SSE event. Providers put the receipt after the bytes that make a response large (OpenAI renders `service_tier` and `usage` after `output`, and a Responses stream restates both in `response.completed`, whose `output` repeats every item), so a reasoning `encrypted_content`, an image result or long text used to push the receipt out of the window. The observer then billed estimates: the Claude Messages stream converter, whose only usage source is this accumulator, settled a 10,500-quota gpt-4o-mini receipt at its 78-quota reservation, and native GPT-6 Cyber responses lost their actual service tier and retained their whole reservation.
+
+Past the window the accumulator now hands the envelope to `responseReceiptScanner` (`relay/model/response_usage_scanner.go`), a byte-level JSON follower that retains only the receipt members `consumeJSON` reads: root `type`, `usage`, `service_tier` and `system_fingerprint`, and `usage`/`service_tier` inside a root `response` or `message` object. Memory is bounded by those members (64 KiB each); string content is skipped at memory-scan speed (~3.7 GB/s). Member names are unescaped and later duplicates replace earlier ones, exactly as `encoding/json` decodes the in-window path, and `TestResponseUsageOversizedEnvelopeDifferential` proves an oversized envelope yields the same receipt as the same envelope without its padding for Responses, Chat Completions and Claude, JSON and SSE.
+
+An oversized envelope the scanner cannot follow (cut off, malformed, a root array, trailing data, or an oversized receipt member) keeps the previous behavior: missing counters are labelled `response_usage_capture_limit` and settlement retains at least the reservation. Its actual tier is unknown, so the accumulator also sets the server-only `Usage.ServiceTierUnverified` (cleared when a later Responses terminal event restates the receipt). A tier-restricted tariff (`ModelBillingPolicy.SupportedServiceTiers`, e.g. GPT-6 Cyber and GPT-6.1 Terra) treats such a receipt as unpriced instead of assuming Standard; MCP tool rounds that ran on different tiers are merged as unverified for the same reason. Router coverage: `router/e2e_cyber_oversized_test.go`.
+
+### Megapixel Image Tariffs (2026-11)
+
+Some image hosts price by output and reference-image area rather than per image. A catalog entry opts in with `ImagePricingConfig.Megapixel` (`adaptor.ImageMegapixelPricing`). The block holds:
+
+- the first-megapixel price and the additional-megapixel price;
+- the reference-image price per megapixel;
+- the pixels per megapixel and the rounding rule (`ceil` per started megapixel, or `exact` pro-rata);
+- the output size step;
+- a fallback megapixel count for references whose dimensions cannot be measured.
+
+`pricing.QuoteImageMegapixels` prices one request with exact fractions. The image controller (`relay/controller/image_megapixel.go`) quotes before the reservation, so the hold and the settlement are the same charge. Models without the block bill exactly as before.
+
+- **DeepInfra FLUX-2-max / FLUX-2-pro:**
+  - Rates are Black Forest Labs' pass-through tariff: max $0.07 first MP plus $0.03 per additional MP; pro $0.03 plus $0.015.
+  - A megapixel is 1024x1024 px. Every started megapixel is billed, separately for the output and for each reference image, and sides round up to a multiple of 32.
+  - Reference images are measured from multipart uploads with `image.DecodeConfig`. An unmeasurable reference is billed at 16 MP and flagged `image_reference_dimensions_unknown_fallback`.
+  - Previously both were flat per image, which under-billed outputs above 1 MP, every edit, and every FLUX-2-pro request (its headline price was the additional-MP rate).
+- **Together AI:**
+  - Together's image API has no `size` field and renders the raw `width`/`height` it receives.
+  - For Together channels (`relay/controller/image_together.go`), the gateway resolves one billed size: the client's `width`/`height`, else its `size`, else the model default. It prices that size and forwards it as `width`/`height`.
+  - Per-MP models (FLUX.2-max, Kontext, FLUX1.1-pro) use the exact pro-rata tariff, `MP = W x H / 1e6`. Steps above the published default add a `steps / default` surcharge.
+  - Per-image models use a megapixel tariff floored at their listed price.
+  - Conflicting `size` and `width`/`height`, ambiguous key spellings, non-JSON bodies and `aspect_ratio` on size-priced models are refused with 400.
+
+Regression: `router/e2e_deepinfra_megapixel_test.go`, `router/e2e_togetherai_image_test.go`.
+
+### Provider-Reported Cost Floor (OpenRouter)
+
+OpenRouter lists each model at its top provider's price but load-balances requests across providers whose prices can be 10-200x higher. It reports the real charge of every request in `usage.cost` (USD; for BYOK, `cost` plus `cost_details.upstream_inference_cost`) on Chat and Responses JSON and on the terminal SSE usage frame. An adaptor that implements `adaptor.ReportedCostBillingPolicy` (the OpenAI adaptor for OpenRouter channels, and the dedicated OpenRouter adaptor) makes settlement charge `max(catalog price, ceil(cost x QuotaPerUsd x group ratio))` (`relay/quota/reported_cost.go`); a free group stays free and a cheaper reported cost keeps the catalog price. `openrouter.ObserveReportedCost` reads the cost from the raw body before presentation converters run and attaches it to the settled usage as `Usage.UpstreamCostUSD` (`json:"-"`, never serialized), and `openrouter.ScrubReportedCostLine` removes `cost`, `is_byok` and `cost_details` from streamed Chat usage chunks so clients never see the operator's provider cost. Previously such requests settled at the listed promo price, e.g. 7,150 quota for a request OpenRouter charged $10 (5,000,000 quota). Regression: `router/e2e_openrouter_cost_test.go`.
+
+#### Terminal retained reservations
+
+When the conservative policy keeps a possibly-forwarded attempt's hold, the attempt is marked pending, because no receipt proved its cost. A cross-channel retry refunds a pending hold (`ResetPerAttemptBillingForRetry`). When the relay stops retrying, `controller.Relay` calls `SettleTerminalRetainedReservation`. It publishes the hold without another debit: the provisional log becomes a consume log flagged `billing_estimated` with reason `retained_reservation_<refund reason>`, used quota grows by the hold, and `user_request_costs` records it. Before this, a terminal failure kept the debit but every ledger except the wallet showed nothing. That includes an explicit `RetryTimes=0`, where every upstream 5xx is terminal (a 4xx is refunded instead, see above). The provisional row stayed filtered out of every Logs query, and `user_request_costs` was reset to 0. The amount charged is unchanged, so only visibility differs. Regression: `router/e2e_regressions_test.go` (`TestE2ETerminalErrorHoldIsVisible`) and `controller/incident_body_reset_*_test.go`.
+
+### Native OpenAI Prompt-Cache Admission (2026-11)
+
+OpenAI's GPT-5.6+ prompt-cache contract ([prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching.md)) bills cache **writes**, and caching is on by default. Without `prompt_cache_options.mode = "explicit"`, OpenAI places one implicit breakpoint and bills the written prefix as a 30-minute write (1.25× uncached input). Explicit `prompt_cache_breakpoint` controls (on content parts, including `function_call_output` output) add writes. `mode = "explicit"` without any breakpoint disables caching, so the request has no write and no read. A 12h lifetime bills 2.5× input and is not metered here.
+
+`openai.ImplicitPromptCacheWrites` (native OpenAI channel + catalog entry with a `CacheWrite5mRatio`) selects the models this applies to. `openai.InspectPromptCacheWriteIntent` is the single parser for these controls, used by both the request guard and admission. Every tiered admission path calls `decideTierAdmissionCacheWrites`: Chat, native Responses, Claude Messages, MCP rounds and WebSocket frames.
+
+- **Short-context tiers fund implicit writes.** The hold prices the whole admitted prompt at `max(input, 30m write)`, so it covers the highest charge the request can incur. Previously the hold assumed no write and under-covered GPT-6 Cyber by 20% of the prompt cost.
+- **Unpublished write tiers are disabled, not guessed.** OpenAI publishes no GPT-6 Cyber cache-write price above 272,000 input tokens (`ModelBillingPolicy.CacheWriteUnpricedFromInputTokens`). `pricing.CacheWriteUnpriced` is shared by admission and settlement. Unless an explicit operator tier supplies `cache_write_5m_ratio`:
+  - Explicit client write controls are refused with HTTP 400 before dispatch: breakpoints, `mode = "implicit"`, or `prewarm`.
+  - Requests without such controls are pinned to `prompt_cache_options.mode = "explicit"`. Admission records the pin with `openai.SetPromptCacheExplicitPin`, and `openai.Adaptor.DoRequest` applies it to exactly that channel/model attempt. The receipt then has no write and settles exactly at the published long-context rates.
+  - Previously, implicit caching wrote nearly every long-context request. Each such receipt settled the whole reservation as an unpriced estimate (2.2× the exact charge in the regression fixture).
+- **Residual window.** The tier is chosen on the admission estimate. A request estimated just below 272,001 tokens whose actual input crosses the threshold can still write in the unpriced tier. Such a receipt stays an unpriced estimate (`unpriced_usage_retained_reservation`, at least the reservation), and its writes are priced no lower than OpenAI's documented generic 30m rule, 1.25x the tier's uncached input (`ModelBillingPolicy.UnpricedCacheWriteInputMultiplier`), instead of the cheaper short-context write rate the tier resolver would otherwise inherit.
+- **Client options are honored.** For metered models, a sanitized `prompt_cache_options` (`mode`, `ttl`, `prewarm`, lower-cased) is forwarded on the native Responses route. `comparison_response_id` diagnostics are dropped because they reference provider response IDs outside the gateway's ownership model. Before, the field was always stripped, so a client that opted out of implicit writes was still billed for them. Other channels and models keep never forwarding the field.
+- **Client control refusals are HTTP 400.** These are marked `adaptor.ErrUnbillableRequestControl` and mapped to 400 `invalid_request_error` at every conversion boundary (`wrapConvertRequestError`): unsupported service tiers, unmetered lifetimes, malformed cache controls, and unpriced explicit writes. They previously surfaced as 500 `convert_request_failed`.
+
+Regression coverage: `relay/controller/native_prompt_cache_billing_test.go` (HTTP ledgers for Chat, Responses and Claude Messages), `relay/controller/native_prompt_cache_admission_test.go` (the 272,000/272,001 boundary, scope and 400 mapping), and `relay/adaptor/openai/prompt_cache_contract_test.go` (parser, sanitizer, attempt-scoped pin).
+
 ### Provisional Request Cost Reconciliation (2025-09)
 
 To prevent lost billing in early client disconnect scenarios, controllers now record a provisional per-request cost at dispatch and reconcile to the final cost when usage becomes available.
@@ -731,6 +874,8 @@ where:
     write1h_price         = (CacheWrite1hRatio if >0 else input_price) or 0 if <0
 ```
 
+A channel entry's omitted write price is filled before this formula runs, from the provider's write/input multiplier (see "Omitted cache-write prices follow the provider's write rule" above), so the `input_price` fallback applies only where no layer publishes a write price above input.
+
 Notes:
 
 - We prevent double-charging by subtracting cache-write tokens from the normal-input bucket; values are clamped to avoid negatives if upstream reports inconsistent totals.
@@ -751,6 +896,7 @@ The billing system now implements a universal, robust two-step billing process f
 **1. Pre-consume:**
 
 - Before sending the request, the system pre-consumes quota based on a fixed per-image price (`image.price_per_image_usd`), multiplied by the appropriate size/quality tier and group ratio.
+- Strict GPT Image 2.5/2.6 models have no catalog per-image price. Reservation precedence: an opted-in megapixel tariff (`image.megapixel`) prices the hold whenever it applies, ignoring `price_per_image_usd`; otherwise a positive `image.price_per_image_usd` does; only when neither applies does the per-image amount default to OpenAI's cost-calculator estimate of the request's image-output tokens (an `auto` or unpriced size/quality resolves to its most expensive case) at the effective output-token price, plus the prompt's UTF-8 byte count at the text-input price spread across the images (`strictGPTImageDefaultReservationUSD`). It prices what the provider renders: the normalized request when the relay re-encodes the body, or the client's own values (omitted size/quality = `auto`) when the body is forwarded verbatim; either body keeps the client's `stream` and `partial_images`, and each requested partial image adds 100 output tokens. It is multiplied by group ratio and image count like a configured price, but size/quality tier multipliers never apply to it (they scale a configured price only). With either reservation source the held and fallback-charged image count is the count the provider renders: the normalized `n` of a re-encoded body, or the client's own positive `n` of a verbatim body (a gateway-only `min_images` raise is not charged; an `n` above `max_images` is held in full). Other per-image billed models (flat price or megapixel tariff) with a verbatim body hold the larger of the client's `n` and the normalized count (`verbatimImageBilledCount`), because their `min_images` may be a provider minimum. The derived default never prices reference-image input, which OpenAI publishes no rule to bound, so an **edit** of these models requires an explicit `image.price_per_image_usd` (or megapixel tariff) and is otherwise refused with `503 image_billing_not_configured` before reservation (`strictGPTImageEditFallbackError`). See `docs/usage/openai-image25-billing.md`.
 - This ensures quota is reserved up front, even if usage data is missing later.
 - For gpt-image-1, the base price for 1024x1024/low is $0.011; higher qualities and sizes use tier multipliers (see `ratio.ImageTierTables`).
 - gpt-image-1-mini uses the same tier table with a $0.005 base price for 1024x1024/low.
@@ -767,6 +913,9 @@ The billing system now implements a universal, robust two-step billing process f
 - gpt-image-1-mini reuses the same bucket logic with prices of $2.00, $0.20, $2.50, $0.25, and $8.00 per 1M tokens respectively.
 - Cached tokens are apportioned between text/image proportionally.
 - The group ratio is applied as a final multiplier.
+- **Strict GPT Image 2.5/2.6 settlement** (`usesStrictGPTImageTokenBilling`) never guesses a modality split. The receipt's token totals are authoritative: input tokens not attributed to text or image are priced at the higher of the two input rates, and a cache-read count without a modality split is credited to the bucket with the smallest cache discount. The result is the most expensive charge consistent with the receipt, logged as `billing_source=provider_tokens_upper_bound` with `billing_estimated` metadata (reason `gpt_image_receipt_modality_upper_bound`). The input count is the larger of `input_tokens` and `total_tokens − output_tokens`, so a receipt that omits `input_tokens` is not billed as output only. A receipt that is missing its input or output count, or whose buckets contradict its totals, settles the larger of the per-image hold (the megapixel-priced hold when an opted-in megapixel tariff applies, otherwise the operator's `image.price_per_image_usd`, otherwise the calculator-derived default) and the receipt's own ceiling (every reported token at the highest applicable uncached rate, `gpt_image_receipt_incomplete_upper_bound`); the hold alone is flagged too (`gpt_image_receipt_unusable_configured_fallback` with `billing_source=configured_fallback` for an operator price, `gpt_image_receipt_unusable_default_reservation` with `billing_source=default_fallback` for the derived default). An omitted cache split is flagged only when it could change the charge (not when every input token is cached or both modalities share one discount). Covered by `relay/controller/image_modality_upper_bound_test.go`.
+- **Streamed GPT Image responses** (`stream=true`, `text/event-stream`) are relayed event by event (`imageStreamHandler`) and settled from the summed usage of their final-image events plus 100 output tokens per partial image (the larger of streamed and requested). Several final-image receipts are charged as their sum, flagged `gpt_image_stream_receipts_summed_upper_bound`, because OpenAI does not say whether each covers one image or the request. A transport failure, client disconnect, `error` event, unreadable event, final event without usable usage (no output or no input count), or fewer receipts than requested images makes the receipt incomplete: strict models settle `max(hold, ceiling)`, older GPT Image models never below the hold, and both are flagged; a stream with no final-image usage at all settles at the hold (`annotateImageStreamUsage`; regression `relay/controller/image_stream_relay_test.go`).
+- **Azure image requests** omit `safety_identifier` and `complexity`, which Azure does not document for images; native OpenAI channels forward both.
 
 - If usage data is missing or unreliable, the system falls back to the pre-consumed per-image price.
 
@@ -792,7 +941,7 @@ The billing system now implements a universal, robust two-step billing process f
 **7. Implementation References:**
 
 - Controller logic: `relay/controller/image.go` (see `RelayImageHelper`, `computeImageUsageQuota`, `computeGptImageTokenQuota`)
-- Pricing constants: `relay/adaptor/openai/constants.go`, `relay/billing/ratio/image.go`
+- Pricing constants: `relay/adaptor/openai/models.go`, `relay/billing/ratio/image.go`
 - Tier tables: `ratio.ImageTierTables`
 
 **8. Tests:**
@@ -1143,33 +1292,33 @@ func (a *Adaptor) GetDefaultModelPricing() map[string]adaptor.ModelConfig {
 
 **Adapters with Native Pricing**:
 
-- `relay/adaptor/openai/constants.go` - 84 OpenAI GPT models
-- `relay/adaptor/anthropic/constants.go` - 15 Anthropic Claude models
-- `relay/adaptor/ali/constants.go` - 89 Alibaba Cloud models
-- `relay/adaptor/baidu/constants.go` - 16 Baidu ERNIE models
-- `relay/adaptor/tencent/constants.go` - 6 Tencent Hunyuan models
-- `relay/adaptor/geminiOpenaiCompatible/constants.go` - 26 Google Gemini models
-- `relay/adaptor/xunfei/constants.go` - 6 iFlytek Spark models
-- `relay/adaptor/vertexai/adaptor.go` - 34 Google Cloud VertexAI models
-- `relay/adaptor/zhipu/constants.go` - 23 Zhipu GLM models
-- `relay/adaptor/deepseek/constants.go` - 2 DeepSeek models
-- `relay/adaptor/groq/constants.go` - current Groq production/preview models plus retired compatibility entries
-- `relay/adaptor/mistral/constants.go` - 10+ Mistral models
-- `relay/adaptor/moonshot/constants.go` - 3 Moonshot models
-- `relay/adaptor/cohere/constant.go` - 12 Cohere Command models
-- `relay/adaptor/ai360/constants.go` - 4 AI360 models
-- `relay/adaptor/doubao/constants.go` - 20+ Doubao models
-- `relay/adaptor/novita/constants.go` - 40+ Novita models
-- `relay/adaptor/openrouter/adaptor.go` - 100+ OpenRouter models
-- `relay/adaptor/replicate/constant.go` - 48 Replicate models
-- `relay/adaptor/aws/adaptor.go` - 31 AWS Bedrock models
-- `relay/adaptor/stepfun/constants.go` - 3 StepFun models
-- `relay/adaptor/lingyiwanwu/constants.go` - 3 LingYi WanWu models
-- `relay/adaptor/minimax/constants.go` - 3 Minimax models
-- `relay/adaptor/baichuan/constants.go` - 2 Baichuan models
-- `relay/adaptor/togetherai/constants.go` - 40+ TogetherAI models
-- `relay/adaptor/siliconflow/constants.go` - 30+ SiliconFlow models
-- `relay/adaptor/xai/constants.go` - current XAI/Grok text, image, and video catalog
+- `relay/adaptor/openai/models.go` - 84 OpenAI GPT models
+- `relay/adaptor/anthropic/models.go` - 15 Anthropic Claude models
+- `relay/adaptor/ali/models.go` - 89 Alibaba Cloud models
+- `relay/adaptor/baidu/models.go` - 16 Baidu ERNIE models
+- `relay/adaptor/tencent/models.go` - 6 Tencent Hunyuan models
+- `relay/adaptor/geminiOpenaiCompatible/models.go` - 26 Google Gemini models
+- `relay/adaptor/xunfei/models.go` - 6 iFlytek Spark models
+- `relay/adaptor/vertexai/models.go` - 34 Google Cloud VertexAI models
+- `relay/adaptor/zhipu/models.go` - 23 Zhipu GLM models
+- `relay/adaptor/deepseek/models.go` - 2 DeepSeek models
+- `relay/adaptor/groq/models.go` - current Groq production/preview models plus retired compatibility entries
+- `relay/adaptor/mistral/models.go` - 10+ Mistral models
+- `relay/adaptor/moonshot/models.go` - 3 Moonshot models
+- `relay/adaptor/cohere/models.go` - 12 Cohere Command models
+- `relay/adaptor/ai360/models.go` - 4 AI360 models
+- `relay/adaptor/doubao/models.go` - 20+ Doubao models
+- `relay/adaptor/novita/models.go` - 40+ Novita models
+- `relay/adaptor/openrouter/models.go` - 100+ OpenRouter models
+- `relay/adaptor/replicate/models.go` - 48 Replicate models
+- `relay/adaptor/aws/models.go` - 31 AWS Bedrock models
+- `relay/adaptor/stepfun/models.go` - 3 StepFun models
+- `relay/adaptor/lingyiwanwu/models.go` - 3 LingYi WanWu models
+- `relay/adaptor/minimax/models.go` - 3 Minimax models
+- `relay/adaptor/baichuan/models.go` - 2 Baichuan models
+- `relay/adaptor/togetherai/models.go` - 40+ TogetherAI models
+- `relay/adaptor/siliconflow/models.go` - 30+ SiliconFlow models
+- `relay/adaptor/xai/models.go` - current XAI/Grok text, image, and video catalog
 
 ### Global Pricing Enhancement and Clean Architecture
 
@@ -1232,7 +1381,7 @@ graph TD
 **✅ Fully Implemented Features**:
 
 - **Four-Layer Pricing System**: Complete implementation with channel overrides → adapter pricing → global fallback → final default
-- **25+ Adapter Pricing**: All major adapters have native pricing in their `constants.go` files
+- **25+ Adapter Pricing**: All major adapters have native pricing in their `models.go` files
 - **Global Pricing Manager**: Automatic merging from 13 selected adapters for comprehensive fallback coverage
 - **Legacy Compatibility**: Backward compatibility maintained through legacy functions in `relay/billing/ratio/model.go`
 - **Real-time Usage**: Active usage in `relay/controller/text.go`, `relay/controller/audio.go`, and `controller/channel-test.go`

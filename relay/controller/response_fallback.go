@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -57,7 +57,7 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		)
 	}
 
-	chatRequest, err := openai.ConvertResponseAPIToChatCompletionRequestWithCatalog(responseAPIRequest, toolCatalog, isNativeGoogleChannel(meta))
+	chatRequest, err := openai.ConvertResponseAPIToChatCompletionRequestWithOptions(responseAPIRequest, toolCatalog, responseFallbackConversionOptions(meta))
 	if err != nil {
 		if errors.Is(err, openai.ErrResponseBackgroundUnsupported) {
 			return openai.ErrorWrapper(err, "background_not_supported", http.StatusBadRequest)
@@ -184,6 +184,12 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		return searchErr
 	}
 
+	// Refuse an invalid client prompt_cache_options before the reservation;
+	// the sanitized value is applied to the serialized provider bytes below.
+	if _, _, err := clientPromptCacheControlsFor(c, meta); err != nil {
+		return wrapConvertRequestError(err)
+	}
+
 	channelModelRatio, channelCompletionRatio := getChannelRatios(c)
 	channelModelConfigs := getChannelModelConfigs(c)
 	pricingAdaptor := resolvePricingAdaptor(meta)
@@ -192,20 +198,28 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
 	ratio := modelRatio * groupRatio
 
+	// Native Google estimation caches its converted body for dispatch. Resolve
+	// the omitted output limit before that conversion so it matches admission.
+	stampDefaultMaxTokens(meta, chatRequest, channelModelConfigs, pricingAdaptor)
 	promptUsage, bizErr := estimatePromptUsage(c, meta, chatRequest)
 	if bizErr != nil {
-		lg.Warn("estimatePromptUsage failed",
-			zap.Error(bizErr.RawError),
+		// The returned error is logged once by the relay outcome at its
+		// status-derived level; this DEBUG line only adds admission context.
+		lg.Debug("estimatePromptUsage failed",
 			zap.String("err_msg", bizErr.Message),
 			zap.Int("status_code", bizErr.StatusCode))
 		return bizErr
 	}
 	promptTokens := promptUsage.PromptTokens
 	meta.PromptTokens = promptTokens
+	// Before the reservation, so the hold covers the output ceiling a
+	// Claude-lowered request sends when the client set none.
+	applyResponseFallbackClaudeMaxOutput(c, meta, responseAPIRequest, chatRequest, channelModelConfigs, pricingAdaptor, promptTokens)
 	preConsumedQuota, bizErr := preConsumeQuota(c, preparedChatQuotaRequest(c, chatRequest), promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta)
 	if bizErr != nil {
-		lg.Warn("preConsumeQuota failed",
-			zap.Error(bizErr.RawError),
+		// The returned error is logged once by the relay outcome at its
+		// status-derived level; this DEBUG line only adds admission context.
+		lg.Debug("preConsumeQuota failed",
 			zap.String("err_msg", bizErr.Message),
 			zap.Int("status_code", bizErr.StatusCode))
 		return bizErr
@@ -226,15 +240,9 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 			FlushInterval: time.Duration(config.StreamingBillingIntervalSec) * time.Second,
 		})
 		streaming.StoreTracker(c, tracker)
-		upstreamCtx, cancelUpstream := context.WithCancel(gmw.Ctx(c))
-		c.Request = c.Request.WithContext(upstreamCtx)
-		streaming.BindUpstreamCancellation(c, cancelUpstream)
-		defer cancelUpstream()
+		defer bindStreamingUpstreamContext(c)()
 
 	}
-	// After the reservation: the hold keeps its current basis and only the
-	// upstream request gains the model's maximum output.
-	applyResponseFallbackClaudeMaxOutput(c, meta, responseAPIRequest, chatRequest, channelModelConfigs, pricingAdaptor, promptTokens)
 	requestAdaptor.Init(meta)
 	if registry != nil {
 		c.Set(ctxkey.ResponseRewriteHandler, nil)
@@ -370,6 +378,7 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		return execErr
 	}
 
+	scopeChatRequestForDestination(c, meta, chatRequest)
 	convertedRequest, err := preparedGoogleOrConvertRequest(c, meta, chatRequest, requestAdaptor)
 	if err != nil {
 		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "convert_request_failed")
@@ -383,13 +392,17 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "marshal_converted_request_failed")
 		return openai.ErrorWrapper(err, "marshal_converted_request_failed", http.StatusInternalServerError)
 	}
+	if jsonData, err = applyClientPromptCacheOptions(c, meta, jsonData); err != nil {
+		_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "prompt_cache_options_refused")
+		return wrapConvertRequestError(err)
+	}
 	requestBody := bytes.NewBuffer(jsonData)
 
 	resp, err := requestAdaptor.DoRequest(c, meta, requestBody)
 	if err != nil {
 		if !(c.GetBool(ctxkey.UpstreamRequestPossiblyForwarded) &&
 			retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "transport_uncertain")) {
-			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, "do_request_failed")
+			_ = returnPreConsumedQuotaConservative(ctx, c, preConsumedQuota, meta.TokenId, doRequestRefundReason(err))
 		}
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
@@ -404,15 +417,33 @@ func relayResponseAPIThroughChat(c *gin.Context, meta *metalib.Meta, responseAPI
 		}
 	}
 
+	// A provider error carrying a usage receipt is paid work: settle it below
+	// like any errored response with usage instead of refunding or replaying it.
+	var paidErrorUsage *relaymodel.Usage
 	if isErrorHappened(meta, resp) {
+		paidErrorUsage = paidUpstreamErrorUsage(c, meta, requestAdaptor, resp)
+	}
+	if paidErrorUsage == nil && isErrorHappened(meta, resp) {
 		if retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "upstream_http_error") {
 			return RelayErrorHandlerWithContext(c, resp)
 		}
+		recordUpstreamClientRejection(c, resp.StatusCode)
 		scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, "upstream_http_error")
+		// Reconcile the provisional request cost like the Chat, Responses and
+		// Claude Messages controllers; it previously kept the admission estimate.
+		if err := recordZeroCostAfterFailure(c, c.GetInt(ctxkey.Id), c.GetString(ctxkey.RequestId)); err != nil {
+			lg.Warn("update user request cost to zero failed", zap.Error(err))
+		}
 		return RelayErrorHandlerWithContext(c, resp)
 	}
 
-	usage, respErr := requestAdaptor.DoResponse(c, resp, meta)
+	var usage *relaymodel.Usage
+	var respErr *relaymodel.ErrorWithStatusCode
+	if paidErrorUsage != nil {
+		usage, respErr = paidErrorUsage, RelayErrorHandlerWithContext(c, resp)
+	} else {
+		usage, respErr = requestAdaptor.DoResponse(c, resp, meta)
+	}
 	applyNativeGoogleUsageEvidence(c, usage)
 	if upstreamCapture != nil {
 		logUpstreamResponseFromCapture(lg, resp, upstreamCapture, "response_api_fallback")

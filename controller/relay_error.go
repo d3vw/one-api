@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"gorm.io/gorm"
 
@@ -181,7 +181,7 @@ func isAdaptorInternalError(err *model.ErrorWithStatusCode) bool {
 	if err == nil {
 		return false
 	}
-	if err.StatusCode >= http.StatusInternalServerError && err.Type == model.ErrorTypeOneAPI {
+	if err.StatusCode >= http.StatusInternalServerError && err.IsOneAPIError() {
 		return true
 	}
 	return false
@@ -337,6 +337,16 @@ func logChannelSuspensionStatus(ctx context.Context, group, model string, failed
 // appendRelayFailureFields so every relay failure remains self-contained even when
 // request-scoped logger bindings are unavailable.
 type processChannelRelayErrorParams struct {
+	StartedAt   time.Time
+	CompletedAt time.Time
+	// ReadOnly marks a read-only provider call (GET/HEAD, e.g. a video status
+	// poll). Its outcome keeps the legacy cooldown policy and never drives the
+	// adaptive ladder, whose rungs describe generation capacity.
+	ReadOnly bool
+	// Revision is the routed channel snapshot's UpstreamRevision, or
+	// dbmodel.AbilityUpstreamRevisionUnknown; it fences outcomes of attempts
+	// routed with a replaced key or endpoint.
+	Revision      int64
 	Attempt       int
 	RequestID     string
 	UserId        int
@@ -399,16 +409,13 @@ func appendRelayFailureFields(params processChannelRelayErrorParams, extra ...za
 	if params.Err.StatusCode > 0 {
 		fields = append(fields, zap.Int("status_code", params.Err.StatusCode))
 	}
+	// Code, type and param are provider-controlled; log only vocabulary-shaped
+	// values and redact free text, credentials and opaque identifiers. The raw
+	// code still drives classification below.
 	errorCode := strings.TrimSpace(fmt.Sprint(params.Err.Code))
-	if errorCode != "" && errorCode != "<nil>" {
-		fields = append(fields, zap.String("error_code", errorCode))
-	}
-	if errorType := strings.TrimSpace(string(params.Err.Type)); errorType != "" {
-		fields = append(fields, zap.String("error_type", errorType))
-	}
-	if errorParam := strings.TrimSpace(params.Err.Param); errorParam != "" {
-		fields = append(fields, zap.String("error_param", errorParam))
-	}
+	fields = append(fields, applog.UntrustedIdentifierFields("error_code", params.Err.Code)...)
+	fields = append(fields, applog.UntrustedIdentifierFields("error_type", string(params.Err.Type))...)
+	fields = append(fields, applog.UntrustedIdentifierFields("error_param", params.Err.Param)...)
 	if quotaScope := oneAPIQuotaScope(params.Err, errorCode); quotaScope != "" {
 		fields = append(fields, zap.String("quota_scope", quotaScope))
 	}
@@ -416,7 +423,7 @@ func appendRelayFailureFields(params processChannelRelayErrorParams, extra ...za
 		if params.Err.MessageContainsRawBody {
 			upstreamError = applog.Redact(params.Err.Message)
 		}
-		if params.Err.Type == model.ErrorTypeOneAPI {
+		if params.Err.IsOneAPIError() {
 			fields = append(fields, zap.String("one_api_error", upstreamError))
 		} else {
 			fields = append(fields, zap.String("upstream_error", upstreamError))
@@ -430,7 +437,7 @@ func appendRelayFailureFields(params processChannelRelayErrorParams, extra ...za
 // Parameters: relayErr is the standardized relay error and errorCode is its normalized code.
 // Returns: one_api_user or one_api_token for local quota failures, otherwise an empty string.
 func oneAPIQuotaScope(relayErr model.ErrorWithStatusCode, errorCode string) string {
-	if relayErr.Type != model.ErrorTypeOneAPI {
+	if !relayErr.IsOneAPIError() {
 		return ""
 	}
 
@@ -486,10 +493,14 @@ var processChannelRelayErrorGateForTest chan struct{}
 // goProcessChannelRelayError snapshots the upstream error into params SYNCHRONOUSLY on
 // the request goroutine before spawning the async processor, so it can never read
 // bizErr.Error.Message while the request goroutine rewrites it for the client response.
+// It also publishes the provisional cooldown (see publishRelayProvisionalCooldown),
+// which the processor releases when done so the persisted outcome replaces it.
 func goProcessChannelRelayError(ctx context.Context, bizErr *model.ErrorWithStatusCode, params processChannelRelayErrorParams) {
 	params.Err = *bizErr // synchronous snapshot on the request goroutine
+	release := publishRelayProvisionalCooldown(ctx, params)
 	gate := processChannelRelayErrorGateForTest
 	graceful.GoCritical(ctx, "processChannelRelayError", func(ctx context.Context) {
+		defer release()
 		if gate != nil {
 			<-gate
 		}
@@ -572,22 +583,17 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 	}
 
 	if params.Err.StatusCode == http.StatusTooManyRequests {
-		// For 429, we will suspend the specific model for a while
-		lg.Warn("ability suspended due to rate limit (429)",
-			appendRelayFailureFields(params,
-				stacklessErrorField(params.Err.RawError),
-				zap.String("suspension_rationale", "upstream rate limit exceeded; suspending ability to allow cooldown"),
-				zap.Duration("suspension_duration", config.ChannelSuspendSecondsFor429),
-			)...,
-		)
-		if suspendErr := dbmodel.SuspendAbility(ctx,
-			params.Group, params.OriginalModel, params.ChannelId,
-			config.ChannelSuspendSecondsFor429); suspendErr != nil {
+		duration, persisted, suspendErr := suspendRelayAbility(ctx, params, "CHANNEL_SUSPEND_SECONDS_FOR_429", config.ChannelSuspendSecondsFor429)
+		if suspendErr != nil {
 			lg.Error("failed to suspend ability for channel",
+				appendRelayFailureFields(params, zap.Error(errors.Wrap(suspendErr, "suspend ability failed")))...)
+		} else if persisted {
+			lg.Warn("ability suspended due to rate limit (429)",
 				appendRelayFailureFields(params,
-					zap.Error(errors.Wrap(suspendErr, "suspend ability failed")),
-				)...,
-			)
+					stacklessErrorField(params.Err.RawError),
+					zap.String("suspension_rationale", "upstream rate limit exceeded; suspending ability to allow cooldown"),
+					zap.Duration("suspension_duration", duration),
+				)...)
 		}
 		emitChannelHealth()
 		return
@@ -620,15 +626,17 @@ func processChannelRelayError(ctx context.Context, params processChannelRelayErr
 			return
 		}
 
-		suspensionDuration = config.ChannelSuspendSecondsFor5XX
-		if suspendErr := dbmodel.SuspendAbility(ctx, params.Group, params.OriginalModel, params.ChannelId, suspensionDuration); suspendErr != nil {
+		var suspendErr error
+		var persisted bool
+		suspensionDuration, persisted, suspendErr = suspendRelayAbility(ctx, params, "CHANNEL_SUSPEND_SECONDS_FOR_5XX", config.ChannelSuspendSecondsFor5XX)
+		if suspendErr != nil {
 			suspensionOutcome = "failed"
 			lg.Error("ability suspension failed after relay failure (normalized 5xx)",
 				appendRelayFailureDiagnosticFields(params, failureKind, suspensionOutcome, suspensionDuration,
 					zap.Error(errors.Wrap(suspendErr, "suspend ability failed")),
 				)...,
 			)
-		} else {
+		} else if persisted {
 			suspensionOutcome = "persisted"
 			lg.Error("ability suspension persisted after relay failure (normalized 5xx)",
 				appendRelayFailureDiagnosticFields(params, failureKind, suspensionOutcome, suspensionDuration,
@@ -703,7 +711,7 @@ func isUserOriginatedRelayError(e *model.ErrorWithStatusCode) bool {
 		return true
 	}
 
-	if e.StatusCode == http.StatusBadRequest && e.Type == model.ErrorTypeOneAPI {
+	if e.StatusCode == http.StatusBadRequest && e.IsOneAPIError() {
 		return true
 	}
 
@@ -715,7 +723,9 @@ func isUserOriginatedRelayError(e *model.ErrorWithStatusCode) bool {
 		return false
 	}
 
-	if e.Type != model.ErrorTypeOneAPI {
+	// Only one-api's own rejection proves the caller was at fault; an upstream
+	// gateway's echoed one_api_error describes that channel's account instead.
+	if !e.IsOneAPIError() {
 		return false
 	}
 
@@ -723,6 +733,12 @@ func isUserOriginatedRelayError(e *model.ErrorWithStatusCode) bool {
 	switch v := e.Code.(type) {
 	case string:
 		code = strings.ToLower(v)
+	}
+
+	// The explicit-proxy boundary is a local request-policy rejection, not an
+	// upstream credential failure. Keep provider-originated 401/403 handling intact.
+	if code == "proxy_channel_required" {
+		return true
 	}
 
 	if code == "insufficient_user_quota" || code == "insufficient_token_quota" ||

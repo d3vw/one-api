@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -38,7 +38,7 @@ func azureRequiresResponseAPI(modelName string) bool {
 		return true
 	}
 	switch normalized {
-	case "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol":
+	case "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol":
 		return true
 	default:
 		return false
@@ -49,6 +49,26 @@ func azureRequiresResponseAPI(modelName string) bool {
 // Exposed so controllers can keep conversion heuristics in sync with the adaptor's routing logic.
 func AzureRequiresResponseAPI(modelName string) bool {
 	return azureRequiresResponseAPI(modelName)
+}
+
+// ShouldForceResponseAPI reports whether this adaptor sends a Chat
+// Completions request to the provider's Responses API surface, so callers
+// that bypass ConvertRequest (raw Chat passthrough) can keep the wire format in
+// sync with the adaptor's routing. Parameter metaInfo is the attempt metadata.
+// It returns true when the upstream request must be a Responses body.
+func ShouldForceResponseAPI(metaInfo *meta.Meta) bool {
+	return shouldForceResponseAPI(metaInfo)
+}
+
+// RequiresNativeEmbeddingBody reports whether an embeddings request must be
+// converted to a provider-native body instead of forwarding the OpenAI
+// payload, so callers that bypass ConvertRequest (raw passthrough) keep the
+// wire format in sync. Parameters: metaInfo is the attempt metadata (nil
+// allowed). It returns true for Doubao vision embedding models, which Ark
+// serves only on /api/v3/embeddings/multimodal with its own body and answer.
+func RequiresNativeEmbeddingBody(metaInfo *meta.Meta) bool {
+	return metaInfo != nil && metaInfo.Mode == relaymode.Embeddings &&
+		metaInfo.ChannelType == channeltype.Doubao && doubao.IsMultimodalEmbeddingModel(metaInfo.ActualModelName)
 }
 
 // shouldForceResponseAPI reports whether the upstream request must use the Response API surface.
@@ -111,7 +131,9 @@ func (a *Adaptor) GetRequestURL(meta *meta.Meta) (string, error) {
 		if idx := strings.Index(requestPath, "?"); idx >= 0 {
 			requestPath = requestPath[:idx]
 		}
-		if strings.TrimSpace(requestPath) == "" {
+		// Claude Messages requests are converted to Chat Completions for Azure
+		// OpenAI deployments; Foundry exposes no deployment-scoped /messages route.
+		if strings.TrimSpace(requestPath) == "" || requestPath == "/v1/messages" {
 			requestPath = "/v1/chat/completions"
 		}
 		if useResponseAPI {
@@ -214,7 +236,16 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 	}
 
 	metaInfo := meta.GetByContext(c)
+	if relayMode == relaymode.Embeddings && RequiresNativeEmbeddingBody(metaInfo) {
+		converted, err := doubao.ConvertMultimodalEmbeddingRequest(c, request)
+		if err != nil {
+			return nil, errors.Wrap(err, "convert doubao multimodal embedding request")
+		}
+		return converted, nil
+	}
 	lg := gmw.GetLogger(c)
+	// Scope before any Chat-to-Responses conversion copies the key.
+	ScopePromptCacheKey(lg, metaInfo, &request.PromptCacheKey, "chat_completions")
 	if shouldNormalizeToolMessageContentForDeepSeek(metaInfo, request) {
 		normalizeClaudeThinkingForDeepSeek(lg, request)
 		enforceDeepSeekHistoryContract(lg, request)
@@ -265,6 +296,22 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 	return request, nil
 }
 
+// generatesTokens reports whether a relay mode asks the provider to generate
+// tokens, so its request carries a completion limit (the client's, renamed to
+// max_completion_tokens, or DEFAULT_MAX_TOKEN). Embeddings, moderation and
+// rerank requests generate none and are forwarded without one, since
+// providers that validate those endpoints strictly reject an unknown limit.
+// Parameters: mode is the relaymode of the request. Returns: false only for
+// the non-generating modes.
+func generatesTokens(mode int) bool {
+	switch mode {
+	case relaymode.Embeddings, relaymode.Moderations, relaymode.Rerank:
+		return false
+	default:
+		return true
+	}
+}
+
 // applyRequestTransformations applies the existing request transformations.
 func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.GeneralOpenAIRequest) error {
 	if meta != nil {
@@ -293,15 +340,17 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 		request.StreamOptions.IncludeUsage = true
 	}
 
-	if request.MaxTokens != 0 {
-		tmpMaxTokens := request.MaxTokens
-		request.MaxCompletionTokens = &tmpMaxTokens
-		request.MaxTokens = 0
-	}
+	if generatesTokens(meta.Mode) {
+		if request.MaxTokens != 0 {
+			tmpMaxTokens := request.MaxTokens
+			request.MaxCompletionTokens = &tmpMaxTokens
+			request.MaxTokens = 0
+		}
 
-	if request.MaxCompletionTokens == nil || *request.MaxCompletionTokens <= 0 {
-		defaultMaxCompletionTokens := config.DefaultMaxToken
-		request.MaxCompletionTokens = &defaultMaxCompletionTokens
+		if request.MaxCompletionTokens == nil || *request.MaxCompletionTokens <= 0 {
+			defaultMaxCompletionTokens := request.FallbackMaxTokens()
+			request.MaxCompletionTokens = &defaultMaxCompletionTokens
+		}
 	}
 
 	actualModel := meta.ActualModelName
@@ -312,18 +361,23 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 	if meta != nil {
 		channelType = meta.ChannelType
 	}
-	// Terra's published model tariff currently covers Standard only. Force a
-	// stable default rather than allowing the upstream project's auto/Fast tier
-	// to incur a higher bill than the quota reserved by this gateway.
-	if channelType == channeltype.OpenAI && normalizedModelName(actualModel) == "gpt-6.1-terra" {
-		if request.ServiceTier != nil && normalizedModelName(*request.ServiceTier) != "default" {
-			return errors.Errorf("GPT-6.1 Terra Standard billing does not support service_tier %q", *request.ServiceTier)
+	// Models whose catalog prices only some service tiers pin the supported
+	// tier rather than allowing the upstream project's auto/Fast tier to incur a
+	// higher bill than the quota reserved by this gateway.
+	if policy, restricted := NativeModelBillingPolicy(channelType, actualModel); restricted && policy.RestrictsServiceTier() {
+		if request.ServiceTier != nil && !policy.SupportsServiceTier(*request.ServiceTier) {
+			return adaptor.UnbillableRequestControl(errors.Errorf("%s Standard billing does not support service_tier %q", actualModel, *request.ServiceTier))
 		}
-		request.ServiceTier = stringRef("default")
+		request.ServiceTier = stringRef(policy.PinnedServiceTier())
 	}
 	supportsReasoning := isModelSupportedReasoning(actualModel)
+	isGemini4Compatible := channelType == channeltype.GeminiOpenAICompatible && geminiOpenaiCompatible.IsGemini4Model(normalizedModelName(actualModel))
 
-	if supportsReasoning {
+	if isGemini4Compatible {
+		if err := applyGemini4CompatibleReasoning(actualModel, request); err != nil {
+			return errors.Wrap(err, "apply Gemini compatible controls")
+		}
+	} else if supportsReasoning {
 		// Sampling depends on the effective effort, not merely on whether the
 		// model is capable of reasoning. Preserve explicit zero values at none.
 		request.ReasoningEffort = normalizeReasoningEffortForModel(actualModel, request.ReasoningEffort)
@@ -341,11 +395,13 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 			request.TopP = nil
 		}
 
-		// Preserve historical Chat-only reasoning semantics (notably o1), but
-		// keep native GPT-6 system instructions for the Responses converter. It
-		// moves the leading system message into the upstream instructions field.
-		_, publishedGPT6 := gpt6ModelRatios[normalizedModelName(actualModel)]
-		if !publishedGPT6 || meta.ChannelType != channeltype.OpenAI || !shouldForceResponseAPI(meta) {
+		// Preserve historical Chat-route reasoning semantics, but keep system
+		// messages on every Responses-converted route (native OpenAI, Azure and
+		// OpenAI-compatible Responses channels): the converter moves the leading
+		// system message into the upstream instructions field, which the
+		// Responses API accepts for every model it serves. Only the legacy
+		// o1-preview/o1-mini snapshots reject system and developer roles.
+		if !shouldForceResponseAPI(meta) || legacyReasoningRejectsSystemRole(actualModel) {
 			request.Messages = func(raw []model.Message) (filtered []model.Message) {
 				for i := range raw {
 					if raw[i].Role != "system" {
@@ -386,8 +442,12 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 		request.ToolChoice = normalized
 	}
 
-	if request.ResponseFormat != nil && request.ResponseFormat.JsonSchema != nil && request.ResponseFormat.JsonSchema.Schema != nil {
-		if normalized, changed := NormalizeStructuredJSONSchema(request.ResponseFormat.JsonSchema.Schema, channelType); changed {
+	// Lossless native-schema provenance follows the actual schema through MCP
+	// retries and shallow copies. Ordinary formats retain the legacy policy.
+	preserveGemini4OutputSchema := isGemini4Compatible && request.ResponseFormat != nil &&
+		request.ResponseFormat.JsonSchema.PreservesNativeConstraintsFor(channelType)
+	if !preserveGemini4OutputSchema && request.ResponseFormat != nil && request.ResponseFormat.JsonSchema != nil && request.ResponseFormat.JsonSchema.Schema != nil {
+		if normalized, changed := NormalizeStructuredJSONSchemaForModel(request.ResponseFormat.JsonSchema.Schema, channelType, actualModel); changed {
 			request.ResponseFormat.JsonSchema.Schema = normalized
 		}
 	}
@@ -395,7 +455,7 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 	if len(request.Functions) > 0 {
 		for idx := range request.Functions {
 			if params, ok := request.Functions[idx].Parameters.(map[string]any); ok && params != nil {
-				if normalized, changed := NormalizeStructuredJSONSchema(params, channelType); changed {
+				if normalized, changed := NormalizeStructuredJSONSchemaForModel(params, channelType, actualModel); changed {
 					request.Functions[idx].Parameters = normalized
 				}
 			}
@@ -406,7 +466,7 @@ func (a *Adaptor) applyRequestTransformations(meta *meta.Meta, request *model.Ge
 		for idx := range request.Tools {
 			if fn := request.Tools[idx].Function; fn != nil {
 				if paramMap, ok := fn.Parameters.(map[string]any); ok && paramMap != nil {
-					if normalized, changed := NormalizeStructuredJSONSchema(paramMap, channelType); changed {
+					if normalized, changed := NormalizeStructuredJSONSchemaForModel(paramMap, channelType, actualModel); changed {
 						fn.Parameters = normalized
 					}
 				}
@@ -473,6 +533,10 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 	openaiRequest.Thinking = request.Thinking
 
 	metaInfo := meta.GetByContext(c)
+	// The shared Claude converter is used by every OpenAI-compatible adaptor and
+	// never carries the key; only this native-aware path scopes and copies it.
+	openaiRequest.PromptCacheKey = request.PromptCacheKey
+	ScopePromptCacheKey(gmw.GetLogger(c), metaInfo, &openaiRequest.PromptCacheKey, "claude_messages")
 	if shouldNormalizeToolMessageContentForDeepSeek(metaInfo, openaiRequest) {
 		normalizeClaudeThinkingForDeepSeek(gmw.GetLogger(c), openaiRequest)
 		enforceDeepSeekHistoryContract(gmw.GetLogger(c), openaiRequest)
@@ -484,6 +548,14 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 				zap.String("model", openaiRequest.Model),
 				zap.Int("rewritten_count", rewrites),
 			)
+		}
+	}
+	if metaInfo != nil && metaInfo.ChannelType == channeltype.GeminiOpenAICompatible {
+		metaInfo.EnsureActualModelName(openaiRequest.Model)
+		if geminiOpenaiCompatible.IsGemini4Model(normalizedModelName(metaInfo.ActualModelName)) {
+			if err := a.applyRequestTransformations(metaInfo, openaiRequest); err != nil {
+				return nil, errors.Wrap(err, "apply Gemini request transformations for Claude conversion")
+			}
 		}
 	}
 	if shouldForceResponseAPI(metaInfo) {

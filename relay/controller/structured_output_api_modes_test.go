@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -73,10 +73,10 @@ func TestStructuredOutputChatCompletionsVariants(t *testing.T) {
 
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
-			gmw.SetLogger(c, logger.Logger)
 			req := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			c.Request = req
+			gmw.SetLogger(c, logger.Logger)
 
 			parsed, err := getAndValidateTextRequest(c, relaymode.ChatCompletions)
 			require.NoError(t, err)
@@ -219,10 +219,10 @@ func TestStructuredOutputClaudeVariants(t *testing.T) {
 
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
-			gmw.SetLogger(c, logger.Logger)
 			req := httptest.NewRequest("POST", "/v1/messages", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			c.Request = req
+			gmw.SetLogger(c, logger.Logger)
 
 			parsed, err := getAndValidateClaudeMessagesRequest(c)
 			require.NoError(t, err)

@@ -77,9 +77,9 @@
         },
         "heading": "Azure OpenAI Configuration",
         "version": {
-          "help": "Default API version used when the request does not specify one (e.g., 2024-03-01-preview).",
+          "help": "API version this channel sends to Azure as the api-version query parameter (e.g., 2024-03-01-preview).",
           "label": "API Version",
-          "note": "Default: 2024-03-01-preview. This can be overridden by request query parameters.",
+          "note": "Default: 2024-03-01-preview. Client request query parameters cannot override it; o1, o3, o4, and Responses-only models use the version they require.",
           "placeholder": "2024-03-01-preview",
           "warning_label": "Important:",
           "warning_text": "The model name should be your deployment name, not the original model name."
@@ -353,6 +353,9 @@
         "clear_all": "Clear All",
         "copy_title": "Click to copy model name",
         "custom_placeholder": "Add custom model...",
+        "defaults_retry": "Retry",
+        "defaults_unavailable": "Default model suggestions could not be loaded, so Fill adds nothing. Retry to load them.",
+        "defaults_unavailable_title": "Default models unavailable",
         "fill_all": "Fill All Supported Models ({{count}})",
         "fill_related": "Fill Related Models ({{count}})",
         "help": "Models available through this channel. Leave empty to allow all provider models. Use the buttons to fill related/all models; duplicates are removed.",
@@ -405,8 +408,18 @@
         "confirm": "Save Anyway",
         "description": "The following Model Mapping keys are not listed in Supported Models. Requests to these aliases will be rejected by the router even though the mapping is saved:",
         "hint": "Correct each entry, or save anyway to keep the mapping as-is.",
+        "pricing_description": "Requests to the following models will be refused until this channel prices them in Model Configs:",
+        "pricing_hint": "Add the missing prices now, or save anyway and price these models before sending traffic to them.",
+        "pricing_requirement": {
+          "image_price_per_image_usd": "Price this model's image output tokens (ratio and completion_ratio) so the default per-image reservation is derived, or set a positive image.price_per_image_usd.",
+          "live_tariff": "Set the Live prices: a positive ratio and completion_ratio, plus audio prompt and completion ratios for models that answer in audio. Image prompt_ratio is optional; without it, images bill at the audio input rate.",
+          "tariff_supplement": "Set the cache prices this provider requires: cached_input_ratio, plus cache_write_5m_ratio and cache_write_1h_ratio where required.",
+          "token_tariff": "Set a positive ratio and completion_ratio, including every tier."
+        },
         "target_description": "The following Model Mapping targets are not recognized as models for this channel. The upstream provider may reject these requests:",
-        "title": "Model Mapping has suspicious entries"
+        "title": "Model Mapping has suspicious entries",
+        "title_combined": "Review the channel configuration before saving",
+        "title_pricing": "Some models need channel pricing"
       },
       "spark": {
         "api_key": {
@@ -528,6 +541,7 @@
         "mapping_targets_not_recognized": "These mapping targets are not recognized as models for this channel: {{entries}}",
         "model_configs_message": "Model Configs are invalid.",
         "model_configs_title": "Invalid configs",
+        "model_configs_unrecognized_keys": "Model \"{{model}}\" has no recognized configuration keys (unknown: {{keys}})",
         "model_mapping_invalid": "Model Mapping has invalid JSON.",
         "model_mapping_invalid_entries": "These Model Mapping entries have empty or non-string values: {{keys}}",
         "model_mapping_parse_error": "Model Mapping JSON is invalid: {{error}}",
@@ -917,7 +931,10 @@
         },
         "title": "Create User",
         "validation": {
+          "password_max_bytes": "Password must be at most {{count}} bytes in UTF-8",
+          "password_max": "Password must be at most {{count}} characters.",
           "password_min": "Password must be at least {{count}} characters.",
+          "username_max": "Username must be at most {{count}} characters.",
           "username_required": "Enter a username."
         }
       },
@@ -1060,6 +1077,10 @@
         "error_title": "Validation error",
         "fix_fields": "Please correct the highlighted fields.",
         "group_required": "Group is required",
+        "password_max_bytes": "Password must be at most {{count}} bytes in UTF-8",
+        "password_max": "Password must be at most {{count}} characters",
+        "password_min": "Password must be at least {{count}} characters",
+        "password_required": "Password is required",
         "quota_min": "Quota must be non-negative",
         "username_max": "Username must be at most 30 characters",
         "username_min": "Username must be at least 3 characters"

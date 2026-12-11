@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -154,7 +154,9 @@ func serveLogCursorPage(c *gin.Context, endpoint string, scope model.LogListScop
 
 	req, err := parseLogCursorRequest(c, endpoint, scope)
 	if err != nil {
-		helper.RespondError(c, err)
+		// A malformed channel reference answers 400; other request errors keep
+		// the /api/* convention.
+		respondResourceRefError(c, err)
 		return
 	}
 

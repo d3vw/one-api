@@ -3,9 +3,10 @@ package controller
 import (
 	"encoding/json"
 
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
 
 	"github.com/Laisky/one-api/model"
+	relaycontroller "github.com/Laisky/one-api/relay/controller"
 	rmodel "github.com/Laisky/one-api/relay/model"
 	"github.com/Laisky/one-api/relay/quota"
 )
@@ -41,11 +42,17 @@ func computeRealtimeSessionQuota(input quota.ComputeInput, lg glog.Logger) quota
 // prepareRealtimeReceiptSettlement returns the final charge and immutable log
 // metadata. Missing work retains the greater of the reservation and known cost,
 // explicitly as an estimate; it neither erases known usage nor charges idle time.
-// A wholly unpriceable receipt also keeps the reservation. Free groups stay free.
+// A wholly unpriceable receipt also keeps the reservation, and so does a native
+// Live receipt with usage in a modality its tariff cannot price, whose measured
+// tokens must never settle at zero. A charge that used a conservative modality
+// price is labelled as an upper bound. Free groups stay free.
 func prepareRealtimeReceiptSettlement(input quota.ComputeInput, preConsumed int64, lg glog.Logger) (quota.ComputeResult, model.LogMetadata) {
 	result := computeRealtimeSessionQuota(input, lg)
 	metadata := realtimeReceiptMetadata(input.Usage, result)
-	estimated := retainRealtimeEstimate(input.Usage) || (result.UnpricedUsage && result.TotalQuota == 0)
+	if result.UpperBoundReason != "" && input.GroupRatio != 0 {
+		metadata = relaycontroller.UpperBoundMetadata(metadata, result.UpperBoundReason)
+	}
+	estimated := retainRealtimeEstimate(input.Usage) || (result.UnpricedUsage && (result.TotalQuota == 0 || result.UnpricedModality))
 	if estimated && input.GroupRatio != 0 {
 		if metadata == nil {
 			metadata = model.LogMetadata{}
@@ -73,8 +80,11 @@ func realtimeReceiptMetadata(usage *rmodel.Usage, result quota.ComputeResult) mo
 	}
 	lowerBound := result.UnpricedUsage
 	for _, record := range usage.Realtime.Records {
+		// Explicitly labelled VIDEO output is a subset of OutputUnallocated
+		// with its own tariff; an unpriced video rate already sets
+		// UnpricedUsage. Only the truly unlabelled remainder is a lower bound.
 		lowerBound = lowerBound || record.Tokens.Unallocated > 0 ||
-			record.Tokens.OutputUnallocated > 0 || record.Tokens.CachedUnallocated > 0
+			record.Tokens.OutputUnallocated-record.Tokens.OutputVideo > 0 || record.Tokens.CachedUnallocated > 0
 	}
 	if lowerBound {
 		metadata["realtime_pricing_lower_bound"] = true

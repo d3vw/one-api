@@ -14,7 +14,6 @@ export function isMobile() {
   return window.innerWidth <= 600;
 }
 
-// eslint-disable-next-line
 export function SnackbarHTMLContent({ htmlContent }) {
   return <div dangerouslySetInnerHTML={{ __html: htmlContent }} />;
 }
@@ -276,15 +275,120 @@ export function removeTrailingSlash(url) {
 }
 
 let channelModels = undefined;
+let channelDefaultModels = undefined;
+// channelDefaultModelsUnsupported is true once /api/models/defaults answered HTTP 404: an older
+// one-api without the endpoint, so fill-related falls back to the full catalog.
+let channelDefaultModelsUnsupported = false;
+// channelDefaultModelsRequest is the in-flight /api/models/defaults request, so retries never overlap.
+let channelDefaultModelsRequest = undefined;
 
+// CHANNEL_DEFAULT_MODELS_UNAVAILABLE_MESSAGE explains why fill-related added nothing while the defaults are unavailable.
+const CHANNEL_DEFAULT_MODELS_UNAVAILABLE_MESSAGE =
+  'Default models could not be loaded, so no related models were filled. Loading them again; please retry in a moment.';
+
+/**
+ * loadChannelModels caches the full provider catalog from /api/models, which feeds model
+ * suggestions, and the zero-config recommendations from /api/models/defaults, which fill
+ * related models. Each result is cached as soon as its own request settles, so a slow or failed
+ * defaults request never delays or drops the catalog. The returned promise settles with the
+ * catalog request alone; a failed catalog request is rethrown for the caller to report.
+ */
 export async function loadChannelModels() {
-  const res = await API.get('/api/models');
-  const { success, data } = res.data;
+  loadChannelDefaultModels();
+  const catalog = await API.get('/api/models');
+  const { success, data } = catalog.data;
   if (!success) {
     return;
   }
   channelModels = data;
   localStorage.setItem('channel_models', JSON.stringify(data));
+}
+
+/**
+ * loadChannelDefaultModels requests /api/models/defaults and caches the outcome through
+ * storeChannelDefaultModels. It returns the in-flight request when one is already running, and the
+ * returned promise never rejects.
+ */
+export function loadChannelDefaultModels() {
+  if (channelDefaultModelsRequest === undefined) {
+    channelDefaultModelsRequest = API.get('/api/models/defaults')
+      .then(
+        (response) => storeChannelDefaultModels({ status: 'fulfilled', value: response }),
+        (reason) => storeChannelDefaultModels({ status: 'rejected', reason })
+      )
+      .finally(() => {
+        channelDefaultModelsRequest = undefined;
+      });
+  }
+  return channelDefaultModelsRequest;
+}
+
+/**
+ * retryChannelDefaultModels handles a fill-related click while the defaults are unavailable: it
+ * reports that nothing was filled and requests the defaults again. It returns the request promise,
+ * which never rejects.
+ */
+export function retryChannelDefaultModels() {
+  showError(CHANNEL_DEFAULT_MODELS_UNAVAILABLE_MESSAGE);
+  return loadChannelDefaultModels();
+}
+
+/**
+ * storeChannelDefaultModels caches a successful /api/models/defaults result. An HTTP 404 marks the
+ * endpoint unsupported (an older server), so getChannelDefaultModels falls back to the full catalog.
+ * Any other failure leaves the defaults unavailable, so fill-related adds nothing until a retry
+ * loads them. Both drop stale persisted defaults; the API interceptor has already reported a failed
+ * request, so only a string summary is logged. It runs detached from its callers, so it never
+ * throws: a storage failure is logged instead.
+ */
+function storeChannelDefaultModels(result) {
+  try {
+    const body = result.status === 'fulfilled' ? result.value?.data : undefined;
+    if (body?.success && body.data && typeof body.data === 'object') {
+      channelDefaultModels = body.data;
+      channelDefaultModelsUnsupported = false;
+      localStorage.setItem('channel_default_models', JSON.stringify(body.data));
+      return;
+    }
+    const reason = result.status === 'rejected' ? String(result.reason?.message || result.reason) : 'unsuccessful response';
+    channelDefaultModelsUnsupported = result.status === 'rejected' && result.reason?.response?.status === 404;
+    if (channelDefaultModelsUnsupported) {
+      console.warn('The server has no default channel models endpoint, so related models fall back to the full catalog: ' + reason);
+    } else {
+      console.warn('Default channel models are unavailable, so fill-related adds nothing until they load: ' + reason);
+    }
+    channelDefaultModels = undefined;
+    localStorage.removeItem('channel_default_models');
+  } catch (error) {
+    console.warn('Default channel models could not be cached: ' + String(error?.message || error));
+  }
+}
+
+/**
+ * getChannelDefaultModels returns the zero-config recommended models for type: the cached or saved
+ * defaults, or the full catalog's models when the server has no defaults endpoint. It returns null
+ * while the defaults are unavailable (not loaded yet or a failed request), so callers never fill the
+ * full catalog by mistake.
+ */
+export function getChannelDefaultModels(type) {
+  if (channelDefaultModelsUnsupported) {
+    return getChannelModels(type);
+  }
+  if (channelDefaultModels === undefined) {
+    const saved = localStorage.getItem('channel_default_models');
+    if (saved) {
+      try {
+        channelDefaultModels = JSON.parse(saved);
+      } catch (error) {
+        throw markPrivateError(error, 'Saved model data could not be parsed.');
+      }
+    }
+  }
+  if (channelDefaultModels && typeof channelDefaultModels === 'object') {
+    const models = channelDefaultModels[type];
+    return Array.isArray(models) ? models : [];
+  }
+  return null;
 }
 
 /** getChannelModels returns cached or saved models for type without changing storage parse errors. */

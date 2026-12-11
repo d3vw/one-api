@@ -9,7 +9,7 @@ import (
 	"github.com/Laisky/one-api/relay/channeltype"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -64,7 +64,8 @@ func preConsumeClaudeMessagesQuota(c *gin.Context, request *ClaudeMessagesReques
 	provider := resolvePricingAdaptor(meta)
 	modelRatio := pricing.ResolveModelRatioAt(request.Model, channelModelConfigs, channelModelRatio, provider, meta.StartTime)
 	cfg, _ := pricing.ResolveModelConfigRatioOnly(request.Model, channelModelConfigs, provider, meta.StartTime)
-	if len(cfg.Tiers) > 0 {
+	contract := promptCacheContractFor(meta, request.Model)
+	if contract.completeAdmission(cfg) {
 		payload := tierAdmissionPreparedPayload(c, request)
 		if c.GetBool(ctxkey.ClaudeDirectPassthrough) {
 			raw, rawErr := common.GetRequestBody(c)
@@ -77,10 +78,6 @@ func preConsumeClaudeMessagesQuota(c *gin.Context, request *ClaudeMessagesReques
 			}
 			payload = json.RawMessage(sanitized)
 		}
-		write5m, write1h, cacheErr := tierAdmissionCacheWrites(payload)
-		if cacheErr != nil {
-			return 0, openai.ErrorWrapper(cacheErr, "invalid_claude_quota_quote", http.StatusBadRequest)
-		}
 		promptUsage := &relaymodel.Usage{PromptTokens: promptTokens}
 		if isNativeGoogleChannel(meta) {
 			if raw, exists := c.Get(nativeGoogleMediaUsageKey); exists {
@@ -89,12 +86,19 @@ func preConsumeClaudeMessagesQuota(c *gin.Context, request *ClaudeMessagesReques
 				}
 			}
 		}
+		write5m, write1h, cacheErr := tierAdmissionCacheWritesForDispatch(c, meta, request.Model, payload, promptUsage.PromptTokens, channelModelConfigs, provider)
+		if cacheErr != nil {
+			if apiErr, ok := unbillableRequestControlError(cacheErr); ok {
+				return 0, apiErr
+			}
+			return 0, openai.ErrorWrapper(cacheErr, "invalid_claude_quota_quote", http.StatusBadRequest)
+		}
 		tierQuote, applies, quoteErr := quotautil.EstimateTierAdmission(quotautil.ComputeInput{
 			Usage: promptUsage, ModelName: request.Model,
 			ModelRatio: modelRatio, ChannelModelRatio: channelModelRatio,
 			GroupRatio: c.GetFloat64(ctxkey.ChannelRatio), ChannelModelConfigs: channelModelConfigs,
 			ChannelCompletionRatio: channelCompletionRatio, PricingAdaptor: provider, RequestTime: meta.StartTime,
-		}, request.MaxTokens, 0, quotautil.AdmissionOptions{CacheWrite5m: write5m, CacheWrite1h: write1h})
+		}, request.MaxTokens, 0, contract.admissionOptions(write5m, write1h, 0))
 		if applies {
 			if quoteErr != nil {
 				return 0, openai.ErrorWrapper(quoteErr, "invalid_claude_quota_quote", http.StatusBadRequest)
@@ -147,7 +151,7 @@ func postConsumeClaudeMessagesQuotaWithTraceID(ctx context.Context, requestId st
 	retainUnpricedUsage(ctx, usage, computeResult)
 
 	quota := exactJinaUsageQuota(ctx, meta, usage, computeResult.TotalQuota, preConsumedQuota+incrementalCharged,
-		computeResult.UsedModelRatio, computeResult.UsedCompletionRatio, groupRatio)
+		computeResult.UsedModelRatio, computeResult.UsedCompletionRatio, groupRatio, nil)
 	if !hasBillableUsage(usage) {
 		quota = preConsumedQuota + incrementalCharged
 		usage.BillingEstimateReason = "missing_or_zero_usage_retained_reservation"
@@ -156,7 +160,7 @@ func postConsumeClaudeMessagesQuotaWithTraceID(ctx context.Context, requestId st
 		quota = max(quota, preConsumedQuota+incrementalCharged)
 	}
 
-	metadata := billingEstimateMetadata(model.AppendCacheWriteTokensMetadata(nil, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens), usage.BillingEstimateReason)
+	metadata := reportedCostFloorMetadata(billingEstimateMetadata(model.AppendCacheWriteTokensMetadata(nil, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens), usage.BillingEstimateReason), usage, computeResult)
 
 	// Use centralized detailed billing function with explicit trace ID
 	quotaDelta := quota - preConsumedQuota - incrementalCharged
@@ -206,7 +210,7 @@ func postConsumeClaudeMessagesQuotaWithTraceID(ctx context.Context, requestId st
 		RequestId:          requestId,
 		TraceId:            traceId,
 		ProvisionalLogId:   provisionalLogId,
-		UserAPIFormat:      resolveUserAPIFormat(meta.Mode),
+		UserAPIFormat:      resolveMetaUserAPIFormat(meta),
 		UpstreamAPIFormat:  apitype.String(meta.APIType),
 		UpstreamEndpoint:   meta.UpstreamRequestURL,
 	})

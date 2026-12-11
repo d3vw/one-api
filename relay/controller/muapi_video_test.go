@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -50,8 +50,8 @@ func muapiVideoContext(t *testing.T, method, path, body, base string, balance in
 	channel.BaseURL = &base
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	gmw.SetLogger(c, logger.Logger)
 	c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+	gmw.SetLogger(c, logger.Logger)
 	c.Request.Header.Set("Content-Type", "application/json")
 	for key, value := range map[string]any{
 		ctxkey.Channel: channeltype.MuAPI, ctxkey.ChannelId: fallbackChannelID, ctxkey.ChannelModel: &channel,

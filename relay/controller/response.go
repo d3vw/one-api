@@ -8,12 +8,12 @@ import (
 	"net/http"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
-	"github.com/Laisky/one-api/common"
 	"github.com/Laisky/one-api/common/ctxkey"
+	applog "github.com/Laisky/one-api/common/logger"
 	"github.com/Laisky/one-api/model"
 	"github.com/Laisky/one-api/relay"
 	"github.com/Laisky/one-api/relay/adaptor/openai"
@@ -60,7 +60,7 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	meta.ActualModelName = metalib.GetMappedModelName(meta.OriginModelName, meta.ModelMapping)
 	metalib.Set2Context(c, meta)
 	meta.IsStream = responseAPIRequest.Stream != nil && *responseAPIRequest.Stream
-	sanitizeResponseAPIRequest(responseAPIRequest, meta.ChannelType)
+	sanitizeResponseAPIRequest(responseAPIRequest, meta.ChannelType, meta.ActualModelName)
 	applyThinkingQueryToResponseRequest(c, responseAPIRequest, meta)
 	if normalized, changed := openai.NormalizeToolChoiceForResponse(responseAPIRequest.ToolChoice); changed {
 		responseAPIRequest.ToolChoice = normalized
@@ -170,17 +170,14 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	outputRatio := ratio * completionRatio
 	backgroundEnabled := responseAPIRequest.Background != nil && *responseAPIRequest.Background
 
-	// Tiered native requests quote and dispatch the same normalized bytes.
-	// Flat pricing retains its existing preparation and reservation order.
+	// Tiered requests and metered prompt-cache contracts quote and dispatch
+	// the same normalized bytes. Other flat pricing retains its order.
 	var preparedBody []byte
 	tierConfig, _ := pricing.ResolveModelConfigRatioOnly(responseAPIRequest.Model, channelModelConfigs, pricingAdaptor, meta.StartTime)
-	if len(tierConfig.Tiers) > 0 {
+	if promptCacheContractFor(meta, responseAPIRequest.Model).completeAdmission(tierConfig) {
 		preparedBody, err = prepareResponseTierBody(c, meta, responseAPIRequest, requestAdaptor)
 		if err != nil {
-			if errors.Is(err, common.ErrAmbiguousJSONKey) {
-				return openai.ErrorWrapper(err, "invalid_request_error", http.StatusBadRequest)
-			}
-			return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
+			return wrapConvertRequestError(err)
 		}
 	}
 
@@ -189,8 +186,9 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	meta.PromptTokens = promptTokens
 	preConsumedQuota, bizErr := preConsumeResponseAPIQuota(c, responseAPIRequest, promptTokens, ratio, outputRatio, backgroundEnabled, meta, preparedBody)
 	if bizErr != nil {
-		lg.Warn("preConsumeResponseAPIQuota failed",
-			zap.Error(bizErr.RawError),
+		// The returned error is logged once by the relay outcome at its
+		// status-derived level; this DEBUG line only adds admission context.
+		lg.Debug("preConsumeResponseAPIQuota failed",
 			zap.String("err_msg", bizErr.Message),
 			zap.Int("status_code", bizErr.StatusCode))
 		return bizErr
@@ -213,10 +211,7 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	} else {
 		requestBody, err = getResponseAPIRequestBody(c, meta, responseAPIRequest, requestAdaptor)
 		if err != nil {
-			if errors.Is(err, common.ErrAmbiguousJSONKey) {
-				return openai.ErrorWrapper(err, "invalid_request_error", http.StatusBadRequest)
-			}
-			return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
+			return wrapConvertRequestError(err)
 		}
 	}
 
@@ -240,7 +235,7 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		// Refund pre-consumed quota since the upstream request failed before any tokens were consumed
 		if !(c.GetBool(ctxkey.UpstreamRequestPossiblyForwarded) &&
 			retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "transport_uncertain")) {
-			scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "do_request_failed")
+			scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), doRequestRefundReason(err))
 		}
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
@@ -269,13 +264,19 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		}
 	}
 
-	// Check for HTTP errors
+	// Check for HTTP errors. A provider error carrying a usage receipt is paid
+	// work: settle it below instead of refunding or replaying the attempt.
+	var paidErrorUsage *relaymodel.Usage
 	if resp.StatusCode != http.StatusOK {
+		paidErrorUsage = paidUpstreamErrorUsage(c, meta, requestAdaptor, resp)
+	}
+	if paidErrorUsage == nil && resp.StatusCode != http.StatusOK {
 		// A provider may have executed paid Search/Fetch before returning an
 		// error without final usage. Retain the funded floor and audit it.
 		if retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "upstream_http_error") {
 			return RelayErrorHandlerWithContext(c, resp)
 		}
+		recordUpstreamClientRejection(c, resp.StatusCode)
 		scheduleConservativeRefund(c, preConsumedQuota, c.GetInt(ctxkey.TokenId), "upstream_http_error")
 		// Reconcile provisional record to 0 since upstream returned error
 		quotaId := c.GetInt(ctxkey.Id)
@@ -290,7 +291,9 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	c.Set(ctxkey.SkipAdaptorResponseBodyLog, true)
 	var usage *relaymodel.Usage
 	var respErr *relaymodel.ErrorWithStatusCode
-	if supportsDeepSeekNativeResponseAPI(meta) {
+	if paidErrorUsage != nil {
+		usage, respErr = paidErrorUsage, RelayErrorHandlerWithContext(c, resp)
+	} else if supportsDeepSeekNativeResponseAPI(meta) {
 		// The dedicated DeepSeek adaptor handles Chat Completions responses. V4
 		// Flash's native Responses endpoint must retain its SSE/JSON wire format,
 		// especially plaintext reasoning items replayed after tool calls.
@@ -308,11 +311,10 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		usage, respErr = requestAdaptor.DoResponse(c, resp, meta)
 	}
 	lg.Debug("response api DoResponse returned",
-		zap.Bool("has_usage", usage != nil),
-		zap.Bool("has_error", respErr != nil),
-		zap.Any("error_detail", respErr),
-		zap.String("model", meta.ActualModelName),
-		zap.String("request_id", c.GetString(ctxkey.RequestId)),
+		append(responseAPIErrorLogFields(usage != nil, respErr),
+			zap.String("model", meta.ActualModelName),
+			zap.String("request_id", c.GetString(ctxkey.RequestId)),
+		)...,
 	)
 	if upstreamCapture != nil {
 		logUpstreamResponseFromCapture(lg, resp, upstreamCapture, "response_api")
@@ -391,4 +393,35 @@ func RelayResponseAPIHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	// success; the settlement marker vetoes a paid cross-channel replay.
 	markResponseSettlement(c, usage, respErr)
 	return respErr
+}
+
+// responseAPIErrorLogFields describes a DoResponse outcome for the DEBUG trace.
+// An in-band provider error can carry free-form code, type and param values,
+// so they are logged through applog.UntrustedIdentifierFields, which keeps
+// vocabulary-shaped values and redacts anything else; the human message is
+// logged unless it is flagged as embedding a raw provider body.
+//
+// Parameters:
+//   - hasUsage: whether DoResponse returned usage.
+//   - respErr: the DoResponse error, or nil.
+//
+// Returns:
+//   - []zap.Field: the outcome fields.
+func responseAPIErrorLogFields(hasUsage bool, respErr *relaymodel.ErrorWithStatusCode) []zap.Field {
+	fields := []zap.Field{
+		zap.Bool("has_usage", hasUsage),
+		zap.Bool("has_error", respErr != nil),
+	}
+	if respErr == nil {
+		return fields
+	}
+	fields = append(fields, zap.Int("status_code", respErr.StatusCode))
+	fields = append(fields, applog.UntrustedIdentifierFields("error_type", string(respErr.Type))...)
+	fields = append(fields, applog.UntrustedIdentifierFields("error_code", respErr.Code)...)
+	fields = append(fields, applog.UntrustedIdentifierFields("error_param", respErr.Param)...)
+	message := respErr.Message
+	if respErr.MessageContainsRawBody {
+		message = applog.Redact(message)
+	}
+	return append(fields, zap.String("error_message", message))
 }

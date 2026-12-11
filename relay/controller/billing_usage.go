@@ -2,9 +2,10 @@ package controller
 
 import (
 	"context"
+	"maps"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -74,16 +75,24 @@ func retainUnpricedUsage(ctx context.Context, usage *relaymodel.Usage, result qu
 	return true
 }
 
+// cloneLogMetadata returns a writable copy of metadata so a caller can add
+// keys without mutating the map it was given. Parameter metadata may be nil.
+// It returns a non-nil map holding the same entries.
+func cloneLogMetadata(metadata model.LogMetadata) model.LogMetadata {
+	out := maps.Clone(metadata)
+	if out == nil {
+		out = make(model.LogMetadata)
+	}
+	return out
+}
+
 // billingEstimateMetadata adds an explicit estimation label without mutating an
 // existing metadata map. An empty reason preserves measured-usage metadata.
 func billingEstimateMetadata(metadata model.LogMetadata, reason string) model.LogMetadata {
 	if reason == "" {
 		return metadata
 	}
-	out := make(model.LogMetadata, len(metadata)+2)
-	for key, value := range metadata {
-		out[key] = value
-	}
+	out := cloneLogMetadata(metadata)
 	out["billing_estimated"] = true
 	out[model.LogMetadataKeyEstimatedCharge] = true
 	out["billing_estimate_reason"] = reason
@@ -100,4 +109,41 @@ func recordZeroCostAfterFailure(c *gin.Context, userID int, requestID string) er
 		return errors.Wrap(err, "record zero cost after confirmed failure")
 	}
 	return nil
+}
+
+// reportedCostFloorMetadata records that settlement charged the provider's
+// reported cost because it exceeded the catalog price (OpenRouter's
+// usage.cost), so an auditor can tell the charge from a catalog price.
+// Parameters: metadata is the consume-log metadata (not mutated), usage the
+// settled receipt and result its computed price. It returns metadata
+// unchanged unless the floor applied.
+func reportedCostFloorMetadata(metadata model.LogMetadata, usage *relaymodel.Usage, result quotautil.ComputeResult) model.LogMetadata {
+	if usage == nil || !result.ReportedCostFloor {
+		return metadata
+	}
+	out := cloneLogMetadata(metadata)
+	out["billing_source"] = "provider_reported_cost"
+	out["upstream_cost_usd"] = usage.UpstreamCostUSD
+	return out
+}
+
+// UpperBoundMetadata labels a measured charge that priced receipt tokens at a
+// conservative upper bound, such as tokens the provider did not attribute to a
+// modality at the highest applicable modality price. It marks the charge as estimated without mutating metadata, keeps an
+// existing estimate reason and billing source, and returns metadata unchanged
+// for an empty reason.
+func UpperBoundMetadata(metadata model.LogMetadata, reason string) model.LogMetadata {
+	if reason == "" {
+		return metadata
+	}
+	out := cloneLogMetadata(metadata)
+	out["billing_estimated"] = true
+	out[model.LogMetadataKeyEstimatedCharge] = true
+	if existing, _ := out["billing_estimate_reason"].(string); existing == "" {
+		out["billing_estimate_reason"] = reason
+	}
+	if _, sourced := out["billing_source"]; !sourced {
+		out["billing_source"] = "provider_tokens_upper_bound"
+	}
+	return out
 }

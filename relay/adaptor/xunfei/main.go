@@ -13,13 +13,12 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 
 	"github.com/Laisky/one-api/common"
-	"github.com/Laisky/one-api/common/config"
 	"github.com/Laisky/one-api/common/helper"
 	"github.com/Laisky/one-api/common/random"
 	"github.com/Laisky/one-api/common/tracing"
@@ -47,7 +46,7 @@ func requestOpenAI2Xunfei(request model.GeneralOpenAIRequest, xunfeiAppId string
 	xunfeiRequest.Parameter.Chat.Temperature = request.Temperature
 	xunfeiRequest.Parameter.Chat.MaxTokens = request.MaxTokens
 	if xunfeiRequest.Parameter.Chat.MaxTokens == 0 {
-		xunfeiRequest.Parameter.Chat.MaxTokens = config.DefaultMaxToken
+		xunfeiRequest.Parameter.Chat.MaxTokens = request.FallbackMaxTokens()
 	}
 	xunfeiRequest.Payload.Message.Text = messages
 
@@ -178,9 +177,11 @@ func StreamHandler(c *gin.Context, meta *meta.Meta, textRequest model.GeneralOpe
 	}
 	common.SetEventStreamHeaders(c)
 	var usage model.Usage
+	providerEnded := false
 	c.Stream(func(w io.Writer) bool {
 		select {
 		case xunfeiResponse := <-dataChan:
+			providerEnded = providerEnded || xunfeiResponse.Payload.Choices.Status == 2
 			usage.PromptTokens += xunfeiResponse.Payload.Usage.Text.PromptTokens
 			usage.CompletionTokens += xunfeiResponse.Payload.Usage.Text.CompletionTokens
 			usage.TotalTokens += xunfeiResponse.Payload.Usage.Text.TotalTokens
@@ -191,6 +192,12 @@ func StreamHandler(c *gin.Context, meta *meta.Meta, textRequest model.GeneralOpe
 			}
 			return true
 		case <-stopChan:
+			if !providerEnded {
+				// The websocket stopped (read or decode error) before the final
+				// status-2 frame; report it so a Claude client never sees the
+				// stream as complete.
+				openai_compatible.MarkStreamInterrupted(c)
+			}
 			openai_compatible.FinalizeStreamWithBridge(c, &usage)
 			return false
 		}

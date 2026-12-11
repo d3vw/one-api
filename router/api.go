@@ -3,7 +3,7 @@ package router
 import (
 	"net/http"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
@@ -51,6 +51,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/browser-config", controller.GetBrowserConfig)
 		apiRouter.GET("/status/channel", controller.GetChannelStatus)
 		apiRouter.GET("/models", middleware.AdminAuth(), controller.DashboardListModels)
+		// Zero-config default models per channel type, the lists new channels and resets use.
+		apiRouter.GET("/models/defaults", middleware.AdminAuth(), controller.DashboardListDefaultModels)
 		// Public endpoint: anonymous users see all supported models; logged-in users see only allowed models
 		apiRouter.GET("/models/display", middleware.OptionalUserAuth(), controller.GetModelsDisplay)
 		// Public endpoint: list enabled MCP servers and their enabled tools
@@ -151,6 +153,7 @@ func SetApiRouter(router *gin.Engine) {
 			channelRoute.POST("/update_balance/:id", controller.UpdateChannelBalance)
 			channelRoute.GET("/pricing/:id", controller.GetChannelPricing)
 			channelRoute.GET("/default-pricing", controller.GetChannelDefaultPricing)
+			channelRoute.POST("/pricing-readiness", controller.CheckChannelPricingReadiness)
 			channelRoute.POST("/", controller.AddChannel)
 			channelRoute.POST("/:id/duplicate", controller.DuplicateChannel)
 			channelRoute.POST("/:id/reset_models", controller.ResetChannelModels)

@@ -12,7 +12,7 @@ import (
 	"github.com/Laisky/one-api/common/tracing"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -20,7 +20,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Laisky/one-api/common"
-	"github.com/Laisky/one-api/common/config"
 	"github.com/Laisky/one-api/common/helper"
 	"github.com/Laisky/one-api/relay/adaptor/aws/internal/streamfinalizer"
 	"github.com/Laisky/one-api/relay/adaptor/aws/utils"
@@ -71,7 +70,7 @@ func ConvertRequest(textRequest relaymodel.GeneralOpenAIRequest) *Request {
 
 	// Handle max tokens
 	if textRequest.MaxTokens == 0 {
-		llamaRequest.MaxTokens = config.DefaultMaxToken
+		llamaRequest.MaxTokens = textRequest.FallbackMaxTokens()
 	} else {
 		llamaRequest.MaxTokens = textRequest.MaxTokens
 	}

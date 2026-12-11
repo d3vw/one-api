@@ -69,13 +69,17 @@ func InitializeGlobalPricingManager(getAdaptor func(apiType int) adaptor.Adaptor
 	logger.Logger.Info("Global pricing manager initialized")
 }
 
-// SetContributingAdapters allows configuration of which adapters contribute to global pricing
+// SetContributingAdapters configures which adapters contribute to global
+// pricing. Parameter apiTypes is copied; a nil slice restores the unset state,
+// in which the next InitializeGlobalPricingManager loads
+// DefaultGlobalPricingAdapters, while an empty non-nil slice means no adapter
+// contributes. Together with GetContributingAdapters this lets callers
+// snapshot and restore the configuration exactly. It returns nothing.
 func SetContributingAdapters(apiTypes []int) {
 	globalPricingManager.mu.Lock()
 	defer globalPricingManager.mu.Unlock()
 
-	globalPricingManager.contributingAdapters = make([]int, len(apiTypes))
-	copy(globalPricingManager.contributingAdapters, apiTypes)
+	globalPricingManager.contributingAdapters = cloneAdapterList(apiTypes)
 	globalPricingManager.initialized = false // Force re-initialization
 
 	logger.Logger.Info("Global pricing adapters updated, will reload on next access")
@@ -93,13 +97,25 @@ func ReloadDefaultConfiguration() {
 	logger.Logger.Info("Reloaded global pricing configuration", zap.Int("adapter_count", len(globalPricingManager.contributingAdapters)))
 }
 
-// GetContributingAdapters returns the current list of contributing adapters
+// GetContributingAdapters returns a copy of the contributing adapter list. It
+// takes no parameters and returns nil while the list is unset (defaults not yet
+// loaded), so SetContributingAdapters(GetContributingAdapters()) restores the
+// exact prior state instead of turning "unset" into "no adapters".
 func GetContributingAdapters() []int {
 	globalPricingManager.mu.RLock()
 	defer globalPricingManager.mu.RUnlock()
 
-	result := make([]int, len(globalPricingManager.contributingAdapters))
-	copy(result, globalPricingManager.contributingAdapters)
+	return cloneAdapterList(globalPricingManager.contributingAdapters)
+}
+
+// cloneAdapterList copies apiTypes while preserving nil. Parameter apiTypes
+// may be nil. It returns nil for nil input and an independent copy otherwise.
+func cloneAdapterList(apiTypes []int) []int {
+	if apiTypes == nil {
+		return nil
+	}
+	result := make([]int, len(apiTypes))
+	copy(result, apiTypes)
 	return result
 }
 
@@ -152,17 +168,19 @@ func (gpm *GlobalPricingManager) initializeUnsafe() {
 		zap.Int("total_adapters", len(gpm.contributingAdapters)))
 }
 
-// mergeAdapterPricing merges pricing from a specific adapter
-// Must be called with write lock held
+// mergeAdapterPricing merges the catalog an adapter contributes to the global
+// fallback layer (adaptor.GlobalFallbackPricing), which keeps first-party-only
+// tariff rules such as native OpenAI's dated schedules out of the catalog other
+// providers inherit. Must be called with write lock held.
 // Returns true if successful, false otherwise
 func (gpm *GlobalPricingManager) mergeAdapterPricing(apiType int) bool {
-	adaptor := gpm.getAdaptorFunc(apiType)
-	if adaptor == nil {
+	provider := gpm.getAdaptorFunc(apiType)
+	if provider == nil {
 		logger.Logger.Warn(fmt.Sprintf("No adaptor found for API type %d", apiType))
 		return false
 	}
 
-	pricing := adaptor.GetDefaultModelPricing()
+	pricing := adaptor.GlobalFallbackPricing(provider)
 	if len(pricing) == 0 {
 		logger.Logger.Warn(fmt.Sprintf("Adaptor %d returned empty pricing", apiType))
 		return false
@@ -361,18 +379,22 @@ func GetModelRatioWithThreeLayers(modelName string, channelOverrides map[string]
 		}
 	}
 
-	// Layer 2: Channel default ratio (adapter's default pricing)
-	if adaptor != nil {
-		// Use GetDefaultModelPricing directly to avoid redundant lookups and function calls
-		if price, exists := adaptor.GetDefaultModelPricing()[modelName]; exists {
-			return price.Ratio
+	// Layers 2 and 3 apply only when the provider has a qualified tariff;
+	// an operator-tariff-only model must not borrow another provider's price.
+	if providerTariffEligible(adaptor, modelName) {
+		// Layer 2: Channel default ratio (adapter's default pricing)
+		if adaptor != nil {
+			// Use GetDefaultModelPricing directly to avoid redundant lookups and function calls
+			if price, exists := adaptor.GetDefaultModelPricing()[modelName]; exists {
+				return price.Ratio
+			}
 		}
-	}
 
-	// Layer 3: Global model pricing (merged from selected adapters)
-	// Respect explicit zero pricing by checking existence, not value.
-	if ratio, exists := GetGlobalModelRatio(modelName); exists {
-		return ratio
+		// Layer 3: Global model pricing (merged from selected adapters)
+		// Respect explicit zero pricing by checking existence, not value.
+		if ratio, exists := GetGlobalModelRatio(modelName); exists {
+			return ratio
+		}
 	}
 
 	// Layer 4: Final fallback - reasonable default
@@ -389,18 +411,21 @@ func GetCompletionRatioWithThreeLayers(modelName string, channelOverrides map[st
 		}
 	}
 
-	// Layer 2: Channel default ratio (adapter's default pricing)
-	if adaptor != nil {
-		// Use GetDefaultModelPricing directly to avoid redundant lookups and function calls
-		if price, exists := adaptor.GetDefaultModelPricing()[modelName]; exists {
-			return price.CompletionRatio
+	// Layers 2 and 3 apply only when the provider has a qualified tariff.
+	if providerTariffEligible(adaptor, modelName) {
+		// Layer 2: Channel default ratio (adapter's default pricing)
+		if adaptor != nil {
+			// Use GetDefaultModelPricing directly to avoid redundant lookups and function calls
+			if price, exists := adaptor.GetDefaultModelPricing()[modelName]; exists {
+				return price.CompletionRatio
+			}
 		}
-	}
 
-	// Layer 3: Global model pricing (merged from selected adapters)
-	// Respect explicit zero pricing by checking existence, not value.
-	if ratio, exists := GetGlobalCompletionRatio(modelName); exists {
-		return ratio
+		// Layer 3: Global model pricing (merged from selected adapters)
+		// Respect explicit zero pricing by checking existence, not value.
+		if ratio, exists := GetGlobalCompletionRatio(modelName); exists {
+			return ratio
+		}
 	}
 
 	// Layer 4: Final fallback - reasonable default
@@ -411,6 +436,12 @@ func GetCompletionRatioWithThreeLayers(modelName string, channelOverrides map[st
 // Parameters: modelName is the billed model, channelConfigs contains JSON overrides, channelOverrides contains legacy flat ratios, provider supplies defaults, and at is request start time.
 // Returns: the effective input ratio, preserving legacy flat override precedence when present.
 func ResolveModelRatioAt(modelName string, channelConfigs map[string]model.ModelConfigLocal, channelOverrides map[string]float64, provider adaptor.Adaptor, at time.Time) float64 {
+	return resolveModelRatio(modelName, channelConfigs, channelOverrides, provider, at, ApplyTimeWindowRatioOnly)
+}
+
+// resolveModelRatio implements ResolveModelRatioAt. Parameters are those of
+// ResolveModelRatioAt plus apply, the time-window step. Returns: the input ratio.
+func resolveModelRatio(modelName string, channelConfigs map[string]model.ModelConfigLocal, channelOverrides map[string]float64, provider adaptor.Adaptor, at time.Time, apply func(adaptor.ModelConfig, time.Time) adaptor.ModelConfig) float64 {
 	if channelOverrides != nil {
 		if override, exists := channelOverrides[modelName]; exists {
 			if !isConfigDerivedTimeWindowRatio(modelName, channelConfigs, override) {
@@ -418,7 +449,7 @@ func ResolveModelRatioAt(modelName string, channelConfigs map[string]model.Model
 			}
 		}
 	}
-	if cfg, ok := ResolveModelConfigRatioOnly(modelName, channelConfigs, provider, at); ok && cfg.Ratio != 0 {
+	if cfg, ok := resolveModelConfigRatioOnly(modelName, channelConfigs, provider, at, apply); ok && cfg.Ratio != 0 {
 		return cfg.Ratio
 	}
 	return GetModelRatioWithThreeLayers(modelName, channelOverrides, provider)
@@ -428,6 +459,13 @@ func ResolveModelRatioAt(modelName string, channelConfigs map[string]model.Model
 // Parameters: modelName is the billed model, channelConfigs contains JSON overrides, channelOverrides contains legacy flat ratios, provider supplies defaults, and at is request start time.
 // Returns: the effective completion ratio, preserving legacy flat override precedence when present.
 func ResolveCompletionRatioAt(modelName string, channelConfigs map[string]model.ModelConfigLocal, channelOverrides map[string]float64, provider adaptor.Adaptor, at time.Time) float64 {
+	return resolveCompletionRatio(modelName, channelConfigs, channelOverrides, provider, at, ApplyTimeWindowRatioOnly)
+}
+
+// resolveCompletionRatio implements ResolveCompletionRatioAt. Parameters are
+// those of ResolveCompletionRatioAt plus apply, the time-window step.
+// Returns: the completion ratio.
+func resolveCompletionRatio(modelName string, channelConfigs map[string]model.ModelConfigLocal, channelOverrides map[string]float64, provider adaptor.Adaptor, at time.Time, apply func(adaptor.ModelConfig, time.Time) adaptor.ModelConfig) float64 {
 	if channelOverrides != nil {
 		if override, exists := channelOverrides[modelName]; exists {
 			if !isConfigDerivedTimeWindowCompletionRatio(modelName, channelConfigs, override) {
@@ -435,7 +473,7 @@ func ResolveCompletionRatioAt(modelName string, channelConfigs map[string]model.
 			}
 		}
 	}
-	if cfg, ok := ResolveModelConfigRatioOnly(modelName, channelConfigs, provider, at); ok && cfg.CompletionRatio != 0 {
+	if cfg, ok := resolveModelConfigRatioOnly(modelName, channelConfigs, provider, at, apply); ok && cfg.CompletionRatio != 0 {
 		return cfg.CompletionRatio
 	}
 	return GetCompletionRatioWithThreeLayers(modelName, channelOverrides, provider)
@@ -462,6 +500,9 @@ func isConfigDerivedTimeWindowCompletionRatio(modelName string, channelConfigs m
 func GetVideoPricingWithThreeLayers(modelName string, channelOverride *adaptor.VideoPricingConfig, provider adaptor.Adaptor) *adaptor.VideoPricingConfig {
 	if channelOverride != nil && channelOverride.HasData() {
 		return channelOverride.Clone()
+	}
+	if !providerTariffEligible(provider, modelName) {
+		return nil
 	}
 
 	if provider != nil {
@@ -491,12 +532,17 @@ type EffectivePricing struct {
 	// Per-token prices (per 1 token)
 	InputRatio       float64
 	OutputRatio      float64 // equals InputRatio * CompletionRatio
+	CompletionRatio  float64 // selected multiplier; zero when absent from the schedule
 	CachedInputRatio float64 // negative means free
 	// Cache-write prices (per 1 token)
 	CacheWrite5mRatio          float64 // zero => use InputRatio; negative => free
 	CacheWrite1hRatio          float64 // zero => use InputRatio; negative => free
 	AppliedTierThreshold       int     // 0 for base tier
 	AppliedOutputTierThreshold int     // 0 for a tier without an output threshold
+	// Embedding is the embedding (modality) price block for this usage: the
+	// config's block with every applicable tier's embedding overlay merged in
+	// tier order. It is read-only and may alias the config's block.
+	Embedding *adaptor.EmbeddingPricingConfig
 }
 
 // ResolveEffectivePricing determines the effective pricing for a model given the
@@ -523,6 +569,7 @@ func ResolveEffectivePricingForUsage(modelName string, inputTokens, outputTokens
 		return EffectivePricing{
 			InputRatio:           baseIn,
 			OutputRatio:          baseIn * baseComp,
+			CompletionRatio:      baseComp,
 			CachedInputRatio:     0,
 			CacheWrite5mRatio:    0,
 			CacheWrite1hRatio:    0,
@@ -530,9 +577,10 @@ func ResolveEffectivePricingForUsage(modelName string, inputTokens, outputTokens
 		}
 	}
 
-	modelPricing := adaptor.GetDefaultModelPricing()
-	if base, ok := modelPricing[modelName]; ok {
-		return ResolveEffectivePricingForUsageFromConfig(inputTokens, outputTokens, base)
+	if providerTariffEligible(adaptor, modelName) {
+		if base, ok := adaptor.GetDefaultModelPricing()[modelName]; ok {
+			return ResolveEffectivePricingForUsageFromConfig(inputTokens, outputTokens, base)
+		}
 	}
 
 	baseRatio := adaptor.GetModelRatio(modelName)
@@ -540,6 +588,7 @@ func ResolveEffectivePricingForUsage(modelName string, inputTokens, outputTokens
 	return EffectivePricing{
 		InputRatio:           baseRatio,
 		OutputRatio:          baseRatio * baseComp,
+		CompletionRatio:      baseComp,
 		CachedInputRatio:     0,
 		CacheWrite5mRatio:    0,
 		CacheWrite1hRatio:    0,
@@ -556,13 +605,15 @@ func ResolveEffectivePricingFromConfig(inputTokens int, base adaptor.ModelConfig
 
 // ResolveEffectivePricingForUsageFromConfig determines pricing from input and
 // output token tiers. Parameters: inputTokens and outputTokens are raw usage
-// counts and base is the model configuration. Returns: the effective prices.
+// counts and base is the model configuration. Returns: the effective prices,
+// including the embedding block the applicable tiers select.
 func ResolveEffectivePricingForUsageFromConfig(inputTokens, outputTokens int, base adaptor.ModelConfig) EffectivePricing {
 	in := base.Ratio
 	comp := base.CompletionRatio
 	cachedIn := base.CachedInputRatio
 	cw5 := base.CacheWrite5mRatio
 	cw1 := base.CacheWrite1hRatio
+	embedding := base.Embedding
 	appliedThreshold := 0
 	appliedOutputThreshold := 0
 
@@ -586,6 +637,7 @@ func ResolveEffectivePricingForUsageFromConfig(inputTokens, outputTokens int, ba
 			if t.CacheWrite1hRatio != 0 {
 				cw1 = t.CacheWrite1hRatio
 			}
+			embedding = mergeEmbeddingPricing(embedding, t.Embedding)
 			appliedThreshold = t.InputTokenThreshold
 			appliedOutputThreshold = t.OutputTokenThreshold
 		}
@@ -594,11 +646,13 @@ func ResolveEffectivePricingForUsageFromConfig(inputTokens, outputTokens int, ba
 	return EffectivePricing{
 		InputRatio:                 in,
 		OutputRatio:                in * comp,
+		CompletionRatio:            comp,
 		CachedInputRatio:           cachedIn,
 		CacheWrite5mRatio:          cw5,
 		CacheWrite1hRatio:          cw1,
 		AppliedTierThreshold:       appliedThreshold,
 		AppliedOutputTierThreshold: appliedOutputThreshold,
+		Embedding:                  embedding,
 	}
 }
 

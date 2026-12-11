@@ -9,8 +9,8 @@ import (
 	"net/url"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
-	gcrypto "github.com/Laisky/go-utils/v6/crypto"
+	gcrypto "github.com/Laisky/go-utils/v7/crypto"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
@@ -38,9 +38,9 @@ type TotpSetupResponse struct {
 // SetupTotp generates a new TOTP secret and QR code for the user
 //
 // Note ([H0llyW00dzZ]): This fixes double-encoding issues where config system name when we put space on it for example "One API" it literally break the encoding
-// as I don't have repo/fork [github.com/Laisky/go-utils/v6/crypto] so I modified here and it default use sha1
+// as I don't have repo/fork [github.com/Laisky/go-utils/v7/crypto] so I modified here and it default use sha1
 //
-// [github.com/Laisky/go-utils/v6/crypto]: https://github.com/Laisky/go-utils
+// [github.com/Laisky/go-utils/v7/crypto]: https://github.com/Laisky/go-utils
 // [H0llyW00dzZ]: https://github.com/H0llyW00dzZ
 func SetupTotp(c *gin.Context) {
 	userID := c.GetInt(ctxkey.Id)
@@ -308,7 +308,7 @@ func AdminGetUserTotpStatus(c *gin.Context) {
 
 	userId, err := resolveUserRef(targetUserRef)
 	if err != nil {
-		helper.RespondError(c, errkind.Mark(errors.New("Invalid user ID"), errkind.Of(err)))
+		respondResourceRefErrorAs(c, err, "Invalid user ID")
 		return
 	}
 
@@ -344,10 +344,10 @@ func AdminDisableUserTotp(c *gin.Context) {
 
 	userId, err := resolveUserRef(targetUserId)
 	if err != nil {
-		// Inherit the resolver's attribution: only the malformed-reference and
-		// not-found sentinels are client-caused. A lookup failure (database or
-		// cache outage) stays Unknown so it keeps reaching the ERROR branch.
-		helper.RespondError(c, errkind.Mark(errors.New("Invalid user ID"), errkind.Of(err)))
+		// Only the malformed-reference and not-found sentinels are
+		// client-caused. A lookup failure (database or cache outage) keeps its
+		// cause, so it reaches the ERROR branch with that cause logged.
+		respondResourceRefErrorAs(c, err, "Invalid user ID")
 		return
 	}
 

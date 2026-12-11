@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
 	"github.com/Laisky/zap"
 	"github.com/Laisky/zap/zapcore"
 	"github.com/Laisky/zap/zaptest/observer"
@@ -19,7 +19,7 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 
 	"github.com/Laisky/one-api/common"
 	"github.com/Laisky/one-api/common/config"
@@ -178,7 +178,6 @@ func runRelayRetryScenarioForRequest(t *testing.T, initial *dbmodel.Channel, req
 		glog.WithZapOptions(zap.WrapCore(func(zapcore.Core) zapcore.Core { return core })),
 	)
 	require.NoError(t, err)
-	gmw.SetLogger(c, requestLogger)
 	requestBody := map[string]any{"model": requestModel, "messages": []map[string]string{{"role": "user", "content": "hi"}}}
 	if requestPath == "/v1/videos" || requestPath == "/v1/videos/generations" {
 		requestBody = map[string]any{"model": requestModel, "prompt": "hi", "duration": 5}
@@ -186,6 +185,7 @@ func runRelayRetryScenarioForRequest(t *testing.T, initial *dbmodel.Channel, req
 	body, err := json.Marshal(requestBody)
 	require.NoError(t, err)
 	c.Request = httptest.NewRequest(method, requestPath, bytes.NewReader(body))
+	gmw.SetLogger(c, requestLogger)
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set(ctxkey.Id, 1)
 	c.Set(ctxkey.TokenId, 2)

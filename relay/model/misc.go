@@ -27,6 +27,20 @@ type Usage struct {
 	BillingEstimateQuotaFloor int64 `json:"-"`
 	// Realtime is server-only accounting evidence; clients cannot inject it via JSON.
 	Realtime *realtime.Ledger `json:"-"`
+	// PromptCache is the producer's declaration of whether PromptTokens counts
+	// the cache buckets. Adaptors that parse a wire format whose semantics are
+	// fixed set it; readers then never guess from the model name. It is
+	// server-only and never read from upstream or client JSON.
+	PromptCache PromptCacheSemantics `json:"-"`
+	// EmbeddingMedia is server-only admission evidence: the non-text items an
+	// embedding request carried. Settlement prices receipt tokens the provider
+	// did not attribute to a modality at the highest of these modalities' prices.
+	EmbeddingMedia *EmbeddingMediaItems `json:"-"`
+	// BillingUpperBoundReason labels a measured charge priced at the largest
+	// amount consistent with a receipt that could not attribute its tokens to
+	// modalities. Unlike BillingEstimateReason it never retains the reservation:
+	// the receipt's own token count still bounds the charge.
+	BillingUpperBoundReason string `json:"-"`
 	// Omitting this field using 'omitempty' is crucial to avoid returning zero values
 	// when conversion mechanisms are not employed, particularly in scenarios like image generation.
 	//
@@ -51,6 +65,12 @@ type Usage struct {
 	CompletionTokensDetails *UsageCompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 	ServiceTier             string                        `json:"service_tier,omitempty"`
 	SystemFingerprint       string                        `json:"system_fingerprint,omitempty"`
+	// ServiceTierUnverified is server-only settlement evidence: the provider
+	// returned a receipt whose actual service tier could not be read (for
+	// example an envelope too large or malformed for the raw-receipt observer),
+	// or merged receipts that disagree. A tariff restricted to particular tiers
+	// must then treat the receipt as unpriced instead of assuming Standard.
+	ServiceTierUnverified bool `json:"-"`
 
 	// -------------------------------------
 	// Custom fields
@@ -67,6 +87,13 @@ type Usage struct {
 	// CacheWrite12hTokens is an observed paid OpenAI retention class, not a
 	// legacy 5m/30m or Anthropic 1h write. Pricing must explicitly handle it.
 	CacheWrite12hTokens int `json:"cache_write_12h_tokens,omitempty"`
+
+	// UpstreamCostUSD is the charge the provider reported for this request in
+	// USD (for example OpenRouter's usage.cost). It is a settlement input only:
+	// it is never serialized (the operator's provider cost must not reach
+	// clients), and settlement honors it only for adaptors that implement
+	// adaptor.ReportedCostBillingPolicy.
+	UpstreamCostUSD float64 `json:"-"`
 }
 
 // NormalizeCachedTokens promotes top-level and DeepSeek provider-specific cache-hit
@@ -176,18 +203,50 @@ const (
 	ErrorTypeGemini ErrorType = "gemini_error"
 )
 
+// Error is the OpenAI-style error object relayed to clients. Decoding it from
+// JSON is tolerant and marks it as provider-sourced; see UnmarshalJSON in
+// error_json.go.
 type Error struct {
 	Message string    `json:"message"`
 	Type    ErrorType `json:"type"`
 	Param   string    `json:"param"`
 	Code    any       `json:"code"`
-	// MessageContainsRawBody identifies complete-body parser fallbacks for explicit application log redaction; API JSON stays unchanged.
+	// MessageContainsRawBody identifies a Message that embeds a complete raw
+	// provider body, for explicit application log redaction; API JSON stays
+	// unchanged. The relay's upstream error handler no longer produces such
+	// messages (it describes unrecognized bodies generically), so the flag is a
+	// safety net for any remaining producer.
 	MessageContainsRawBody bool `json:"-"`
+	// FromUpstream records that the failure was produced by, or copied from, the
+	// upstream provider (its response body, status or transport) rather than by
+	// one-api itself. Every Error decoded from JSON is marked (see UnmarshalJSON),
+	// because wire bytes never originate in this process; adaptors set it when
+	// they build an Error from provider fields (see NewUpstreamError). It is
+	// omitted from JSON, so a provider can neither set nor clear it. See
+	// IsOneAPIError.
+	FromUpstream bool `json:"-"`
 	// RawError preserves the original upstream or internal error for diagnostics.
 	// Omitted from JSON to avoid leaking provider internals.
 	RawError error `json:"-"`
 }
 
+// IsOneAPIError reports whether one-api itself produced e with ErrorTypeOneAPI.
+// A provider body that carries "one_api_error" (for example another one-api
+// instance behind a channel) describes that provider, not this gateway, so every
+// classifier that exempts one-api's own errors from retry, ability suspension,
+// channel health or delivery attribution must use this instead of comparing Type.
+// Provenance survives only while the Error value is copied whole: code that
+// rebuilds an Error field by field from a provider error must set FromUpstream.
+//
+// Returns:
+//   - bool: true only for locally produced one_api_error values.
+func (e Error) IsOneAPIError() bool {
+	return e.Type == ErrorTypeOneAPI && !e.FromUpstream
+}
+
+// ErrorWithStatusCode is an Error with the HTTP status reported to the client.
+// It has its own UnmarshalJSON (error_json.go) so that decoding keeps
+// status_code instead of using the promoted Error.UnmarshalJSON.
 type ErrorWithStatusCode struct {
 	Error
 	StatusCode int `json:"status_code"`

@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/Laisky/zap/zapcore"
 	"github.com/Laisky/zap/zaptest/observer"
@@ -237,8 +237,8 @@ func TestIncidentBodyResetChannelImpactRouting(t *testing.T) {
 				})}
 				recorder := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(recorder)
-				gmw.SetLogger(c, gmw.GetLogger(ctx))
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek-flash","stream":false,"max_tokens":1000,"messages":[{"role":"user","content":"synthetic impact fixture"}]}`))
+				gmw.SetLogger(c, gmw.GetLogger(ctx))
 				c.Request.Header.Set("Content-Type", "application/json")
 				for key, value := range map[string]any{ctxkey.Id: 92001, ctxkey.TokenId: 92002, ctxkey.TokenName: "incident-fixture-token", ctxkey.Group: "default", ctxkey.RequestModel: incidentBodyResetModel, ctxkey.RequestId: "incident-impact-routing", ctxkey.TokenQuota: incidentBodyResetBalance, ctxkey.TokenQuotaUnlimited: false, ctxkey.UserObj: &dbmodel.User{Id: 92001, Quota: incidentBodyResetBalance}, ctxkey.Username: "incident-fixture-owner"} {
 					c.Set(key, value)
@@ -290,8 +290,12 @@ func TestIncidentBodyResetChannelImpactRouting(t *testing.T) {
 					require.Contains(t, recorder.Body.String(), "read_response_body_failed")
 					require.Equal(t, incidentBodyResetBalance-hold, owner.Quota)
 					require.Len(t, rows, 1)
-					require.Equal(t, dbmodel.LogTypeProvisional, rows[0].Type)
+					// The terminal relay publishes the retained hold as a visible,
+					// estimate-flagged consume row instead of stranding it as a
+					// provisional row that every Logs query filters out.
+					require.Equal(t, dbmodel.LogTypeConsume, rows[0].Type)
 					require.EqualValues(t, hold, rows[0].Quota)
+					require.Equal(t, true, rows[0].Metadata["billing_estimated"])
 				}
 			})
 		}

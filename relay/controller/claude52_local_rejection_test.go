@@ -3,8 +3,8 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
-	gmw "github.com/Laisky/gin-middlewares/v7"
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/Laisky/zap/zapcore"
 	"github.com/Laisky/zap/zaptest/observer"
@@ -65,13 +65,13 @@ func TestClaude52LocalRejectionAccounting(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
 			lg, err := glog.New(glog.WithName("claude52-local"), glog.WithZapOptions(zap.WrapCore(func(zapcore.Core) zapcore.Core { return core })))
 			require.NoError(t, err)
-			gmw.SetLogger(c, lg)
 			c.Set(ctxkey.RequestModel, "claude-fable-5-2")
 			requestID := "claude52-local-" + tc.name
 			c.Set(ctxkey.RequestId, requestID)
 			require.NoError(t, model.UpdateUserRequestCostQuotaByRequestID(fallbackUserID, requestID, 0))
 			payload := fmt.Sprintf(`{"model":"claude-fable-5-2","max_tokens":64,"messages":[{"role":"user","content":"hello"}]%s}`, tc.controls)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(payload))
+			gmw.SetLogger(c, lg)
 			c.Request.Header.Set("Content-Type", "application/json")
 			failure := RelayClaudeMessagesHelper(c)
 			require.NotNil(t, failure)

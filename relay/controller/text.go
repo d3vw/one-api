@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/render"
@@ -24,6 +24,7 @@ import (
 	"github.com/Laisky/one-api/relay/adaptor"
 	"github.com/Laisky/one-api/relay/adaptor/common/deepseekcompat"
 	"github.com/Laisky/one-api/relay/adaptor/common/structuredjson"
+	"github.com/Laisky/one-api/relay/adaptor/gemini"
 	"github.com/Laisky/one-api/relay/adaptor/openai"
 	"github.com/Laisky/one-api/relay/apitype"
 	"github.com/Laisky/one-api/relay/channeltype"
@@ -121,6 +122,7 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		structuredjson.EnsureInstruction(textRequest)
 		textRequest.ResponseFormat = nil
 	}
+	stampDefaultMaxTokens(meta, textRequest, channelModelConfigs, pricingAdaptor)
 	requestAdaptor.Init(meta)
 	requestBody, err := getRequestBody(c, meta, textRequest, requestAdaptor, systemPromptReset)
 	if err != nil {
@@ -130,8 +132,9 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	// pre-consume quota
 	promptUsage, bizErr := estimatePromptUsage(c, meta, textRequest)
 	if bizErr != nil {
-		lg.Warn("estimatePromptUsage failed",
-			zap.Error(bizErr.RawError),
+		// The returned error is logged once by the relay outcome at its
+		// status-derived level; this DEBUG line only adds admission context.
+		lg.Debug("estimatePromptUsage failed",
 			zap.Int("status_code", bizErr.StatusCode),
 			zap.String("err_msg", bizErr.Message))
 		return bizErr
@@ -140,8 +143,9 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 	meta.PromptTokens = promptTokens
 	preConsumedQuota, bizErr := preConsumeQuota(c, preparedChatQuotaRequest(c, textRequest), promptUsage, modelRatio, completionRatio, channelModelRatio, groupRatio, channelModelConfigs, channelCompletionRatio, meta)
 	if bizErr != nil {
-		lg.Warn("preConsumeQuota failed",
-			zap.Error(bizErr.RawError),
+		// The returned error is logged once by the relay outcome at its
+		// status-derived level; this DEBUG line only adds admission context.
+		lg.Debug("preConsumeQuota failed",
 			zap.Int("status_code", bizErr.StatusCode),
 			zap.String("err_msg", bizErr.Message))
 		return bizErr
@@ -175,10 +179,7 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			Ctx:                    gmw.Ctx(c),
 		})
 		streaming.StoreTracker(c, tracker)
-		upstreamCtx, cancelUpstream := context.WithCancel(gmw.Ctx(c))
-		c.Request = c.Request.WithContext(upstreamCtx)
-		streaming.BindUpstreamCancellation(c, cancelUpstream)
-		defer cancelUpstream()
+		defer bindStreamingUpstreamContext(c)()
 
 	}
 
@@ -208,7 +209,11 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 		if execErr == nil {
 			c.Status(http.StatusOK)
-			if err := (render.JSON{Data: response}).Render(c.Writer); err != nil {
+			wireResponse := response
+			if chatProviderMetadataScope(meta) == relaymodel.ProviderMetadataNative {
+				wireResponse = gemini.ChatResponseForWire(c, response)
+			}
+			if err := (render.JSON{Data: wireResponse}).Render(c.Writer); err != nil {
 				execErr = openai.ErrorWrapper(err, "write_mcp_response_failed", http.StatusInternalServerError)
 			}
 		}
@@ -287,18 +292,11 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		return execErr
 	}
 
-	// Reuse the exact request bytes prepared before admission. Do not repeat
-	// provider transformations after quoting, which can inject unpriced work.
-
-	// for debug
-	requestBodyBytes, _ := io.ReadAll(requestBody)
-	requestBody = bytes.NewBuffer(requestBodyBytes)
-
-	// ST-022: when this Chat request is served by a Responses upstream and an exact
-	// transcript checkpoint exists, continue from the bound upstream handle and send
-	// only the delta. Fails open to the full body on any miss (pure optimization).
+	// Dispatch the admitted provider payload. The checkpoint optimization may
+	// replace just the input with a delta tied to the prior upstream response.
+	// When that cannot preserve the admitted cache policy, replay the full body.
 	if newBody, matched := matchChatCheckpoint(c, meta, textRequest); matched {
-		requestBody = bytes.NewBuffer(newBody)
+		requestBody = bytes.NewReader(newBody)
 	}
 
 	// do request
@@ -314,7 +312,7 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 		} else {
 			// Own both the refund and ledger reconciliation before the deferred audit.
 			// The detached lifecycle survives cancellation without duplicate credits.
-			scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, "do_request_failed")
+			scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, doRequestRefundReason(err))
 		}
 		// ErrorWrapper will log the error, so we don't need to log it here
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
@@ -333,11 +331,18 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 			lg.Warn("record provisional user request cost failed", zap.Error(err), zap.String("request_id", requestId))
 		}
 	}
+	// A provider error carrying a usage receipt is paid work: settle it below
+	// like any errored response with usage instead of refunding or replaying it.
+	var paidErrorUsage *relaymodel.Usage
 	if isErrorHappened(meta, resp) {
+		paidErrorUsage = paidUpstreamErrorUsage(c, meta, requestAdaptor, resp)
+	}
+	if paidErrorUsage == nil && isErrorHappened(meta, resp) {
 		if retainDeepSeekToolAttempt(c, preConsumedQuota, meta.TokenId, "upstream_http_error") {
 			return RelayErrorHandlerWithContext(c, resp)
 		}
 		// refund pre-consumed quota under lifecycle management so shutdown waits for it
+		recordUpstreamClientRejection(c, resp.StatusCode)
 		scheduleConservativeRefund(c, preConsumedQuota, meta.TokenId, "upstream_http_error")
 		// Reconcile provisional record to 0 since upstream returned error
 		quotaId := c.GetInt(ctxkey.Id)
@@ -350,8 +355,15 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 
 	// do response
 	c.Set(ctxkey.SkipAdaptorResponseBodyLog, true)
-	usage, respErr := requestAdaptor.DoResponse(c, resp, meta)
+	var usage *relaymodel.Usage
+	var respErr *relaymodel.ErrorWithStatusCode
+	if paidErrorUsage != nil {
+		usage, respErr = paidErrorUsage, RelayErrorHandlerWithContext(c, resp)
+	} else {
+		usage, respErr = requestAdaptor.DoResponse(c, resp, meta)
+	}
 	applyNativeGoogleUsageEvidence(c, usage)
+	applyEmbeddingInputEvidence(c, meta, usage)
 	if upstreamCapture != nil {
 		logUpstreamResponseFromCapture(lg, resp, upstreamCapture, "chat_completions")
 	} else {
@@ -483,11 +495,16 @@ func RelayTextHelper(c *gin.Context) *relaymodel.ErrorWithStatusCode {
 // getRequestBody constructs the mapped provider payload while preserving explicit raw passthrough.
 // Shared Chat DTOs exclude Claude-only controls without mutating caller-owned request fields.
 func getRequestBody(c *gin.Context, meta *metalib.Meta, textRequest *relaymodel.GeneralOpenAIRequest, adaptor adaptor.Adaptor, systemPromptReset bool) (io.Reader, error) {
+	lg := gmw.GetLogger(c)
 	c.Set(tierAdmissionProviderBodyKey, []byte(nil))
 	originalBody, err := common.GetRequestBody(c)
 	if err != nil {
 		return nil, errors.Wrap(err, "get raw request body")
 	}
+	// Gateway-emitted provider metadata replayed by clients is scoped to the destination on
+	// every branch below, so a model switch never forwards it to a provider that rejects it.
+	metadataScope := chatProviderMetadataScope(meta)
+	scopeChatRequestForDestination(c, meta, textRequest)
 
 	if textRequest.ResponseFormat == nil &&
 		!config.EnforceIncludeUsage &&
@@ -495,14 +512,30 @@ func getRequestBody(c *gin.Context, meta *metalib.Meta, textRequest *relaymodel.
 		meta.OriginModelName == meta.ActualModelName &&
 		meta.ChannelType != channeltype.OpenAI &&
 		meta.ChannelType != channeltype.Baichuan &&
-		meta.ForcedSystemPrompt == "" {
+		meta.ForcedSystemPrompt == "" &&
+		// A Responses-wire upstream (Azure GPT-5, Responses-format compatible
+		// channels) needs the converted body, never the raw Chat payload.
+		!openai.ShouldForceResponseAPI(meta) &&
+		// Provider-native embedding bodies (Doubao multimodal) are built by
+		// ConvertRequest; the OpenAI bytes would reach the wrong schema.
+		!openai.RequiresNativeEmbeddingBody(meta) {
 		c.Set(ctxkey.ConvertedRequest, textRequest)
 		// Decide on decoded root keys, never on byte substrings: a JSON escape
 		// or case-folded spelling of extra_body (or of any typed field) must
 		// not bypass the allowlisted normalization below.
-		if (c.Request == nil || c.Request.URL == nil || !c.Request.URL.Query().Has("thinking")) && chatRawPassthroughSafe(originalBody) {
-			c.Set(tierAdmissionProviderBodyKey, originalBody)
-			return bytes.NewBuffer(originalBody), nil
+		passthroughBody, scopedCarriers, scopeErr := relaymodel.ScopeChatBodyProviderMetadata(originalBody, metadataScope)
+		if scopeErr != nil {
+			// The typed request is already scoped; normalize from it instead of unvetted bytes.
+			lg.Debug("raw chat passthrough skipped: provider metadata scope failed", zap.Error(scopeErr))
+			passthroughBody = nil
+		} else if scopedCarriers > 0 {
+			lg.Debug("scoped gateway provider metadata in raw chat passthrough",
+				zap.String("scope", metadataScope.String()),
+				zap.Int("scoped_carriers", scopedCarriers),
+			)
+		}
+		if passthroughBody != nil && (c.Request == nil || c.Request.URL == nil || !c.Request.URL.Query().Has("thinking")) && chatRawPassthroughSafe(passthroughBody) {
+			return finalizeChatProviderBody(c, meta, passthroughBody)
 		}
 		jsonData, err := json.Marshal(textRequest)
 		if err != nil {
@@ -513,7 +546,6 @@ func getRequestBody(c *gin.Context, meta *metalib.Meta, textRequest *relaymodel.
 			return nil, errors.Wrap(mergeErr, "normalize passthrough request fields")
 		}
 		if config.DebugEnabled && changed && hasPassthroughDiagnostics(stats) {
-			lg := gmw.GetLogger(c)
 			lg.Debug("normalized chat passthrough request payload",
 				zap.Int("unknown_preserved", stats.UnknownPreserved),
 				zap.Int("allowed_root_preserved", stats.AllowedRootPreserved),
@@ -522,8 +554,7 @@ func getRequestBody(c *gin.Context, meta *metalib.Meta, textRequest *relaymodel.
 				zap.Int("extra_body_rejected", stats.ExtraBodyRejected),
 			)
 		}
-		c.Set(tierAdmissionProviderBodyKey, merged)
-		return bytes.NewBuffer(merged), nil
+		return finalizeChatProviderBody(c, meta, merged)
 	}
 
 	convertedRequest, err := adaptor.ConvertRequest(c, meta.Mode, textRequest)
@@ -540,13 +571,13 @@ func getRequestBody(c *gin.Context, meta *metalib.Meta, textRequest *relaymodel.
 
 	// When upstream expects the native OpenAI chat payload and we didn't rewrite the
 	// system prompt, merge unknown user fields (e.g. encrypted extensions) back into
-	// the converted JSON so we can preserve pass-through semantics.
-	if _, isChatPayload := convertedRequest.(*relaymodel.GeneralOpenAIRequest); isChatPayload && (meta.APIType == apitype.OpenAI || meta.APIType == apitype.Azure) {
+	// the converted JSON so we can preserve pass-through semantics. Vertex managed
+	// open models use this chat envelope too; native Gemini/Claude payloads do not.
+	if _, isChatPayload := convertedRequest.(*relaymodel.GeneralOpenAIRequest); isChatPayload && (meta.APIType == apitype.OpenAI || meta.APIType == apitype.Azure || meta.APIType == apitype.VertexAI) {
 		allowUnknown := meta.ChannelType == channeltype.OpenAI && !config.EnforceIncludeUsage && !systemPromptReset
 		if merged, stats, changed, mergeErr := mergeControlledPassthroughJSON(originalBody, jsonData, allowUnknown); mergeErr == nil {
 			jsonData = merged
 			if config.DebugEnabled && changed && hasPassthroughDiagnostics(stats) {
-				lg := gmw.GetLogger(c)
 				lg.Debug("merged chat request passthrough fields",
 					zap.Bool("allow_unknown", allowUnknown),
 					zap.Int("unknown_preserved", stats.UnknownPreserved),
@@ -561,10 +592,22 @@ func getRequestBody(c *gin.Context, meta *metalib.Meta, textRequest *relaymodel.
 		}
 	}
 
-	lg := gmw.GetLogger(c)
 	lg.Debug("converted request", zap.ByteString("json", jsonData))
-	c.Set(tierAdmissionProviderBodyKey, jsonData)
-	return bytes.NewBuffer(jsonData), nil
+	return finalizeChatProviderBody(c, meta, jsonData)
+}
+
+// finalizeChatProviderBody applies destination-level wire policies to the final
+// Chat provider bytes and records them as the exact payload admission prices.
+// Parameters: c carries the request, meta identifies the destination and body
+// is the serialized payload. It returns the reader to dispatch, or a client
+// refusal (see applyClientPromptCacheOptions) raised before any reservation.
+func finalizeChatProviderBody(c *gin.Context, meta *metalib.Meta, body []byte) (io.Reader, error) {
+	body, err := applyClientPromptCacheOptions(c, meta, body)
+	if err != nil {
+		return nil, errors.Wrap(err, "apply prompt-cache controls")
+	}
+	c.Set(tierAdmissionProviderBodyKey, body)
+	return bytes.NewBuffer(body), nil
 }
 
 // requiresJSONSchemaDowngrade reports whether the selected channel requires the legacy JSON-schema downgrade.

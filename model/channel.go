@@ -2,7 +2,6 @@ package model
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -14,7 +13,6 @@ import (
 	"github.com/Laisky/one-api/common/helper"
 	"github.com/Laisky/one-api/common/identity"
 	"github.com/Laisky/one-api/common/logger"
-	"github.com/Laisky/one-api/relay/channeltype"
 )
 
 // ChannelTestingModelSkip is the sentinel testing_model value that excludes a
@@ -63,13 +61,19 @@ type Channel struct {
 	// a row no relation-aware writer has stored (one written before the relation existed,
 	// or by an older binary), whose column is complete. It deliberately has no column
 	// default, so existing rows read back NULL and startup reconciliation finds them.
-	GroupTruncated *bool   `json:"-" gorm:"column:group_truncated;index"`
-	UsedQuota      int64   `json:"used_quota" gorm:"bigint;default:0"`
-	ModelMapping   *string `json:"model_mapping" gorm:"type:text"`
-	Priority       *int64  `json:"priority" gorm:"bigint;default:0"`
-	Config         string  `json:"config"`
-	SystemPrompt   *string `json:"system_prompt" gorm:"type:text"`
-	RateLimit      *int    `json:"ratelimit" gorm:"column:ratelimit;default:0"`
+	GroupTruncated *bool `json:"-" gorm:"column:group_truncated;index"`
+	// UpstreamRevision counts changes of the upstream identity (the columns in
+	// abilityUpstreamColumns). A relay attempt carries the revision of the channel
+	// snapshot it was routed with, so an outcome produced by a replica whose cache
+	// still holds the previous key or endpoint cannot drive the adaptive cooldown
+	// of the new upstream. Never accepted from API input.
+	UpstreamRevision int64   `json:"-" gorm:"column:upstream_revision;not null;default:0"`
+	UsedQuota        int64   `json:"used_quota" gorm:"bigint;default:0"`
+	ModelMapping     *string `json:"model_mapping" gorm:"type:text"`
+	Priority         *int64  `json:"priority" gorm:"bigint;default:0"`
+	Config           string  `json:"config"`
+	SystemPrompt     *string `json:"system_prompt" gorm:"type:text"`
+	RateLimit        *int    `json:"ratelimit" gorm:"column:ratelimit;default:0"`
 	// Preferred testing model for this channel (optional).
 	// If empty or nil, the system auto-selects the cheapest chat-format model at test
 	// time. Set it to ChannelTestingModelSkip to exclude the channel from testing.
@@ -256,6 +260,9 @@ func BatchInsertChannels(channels []Channel) error {
 			return errors.Wrapf(err, "normalize hidden models for channel at index %d", i)
 		}
 		channels[i].TestingModel = channels[i].NormalizeTestingModel(channels[i].TestingModel)
+		if err := channels[i].canonicalizeConfig(); err != nil {
+			return errors.Wrapf(err, "canonicalize config of channel at batch index %d", i)
+		}
 		if err := validateJinaChannelConfiguration(&channels[i]); err != nil {
 			return errors.Wrapf(err, "validate channel at batch index %d", i)
 		}
@@ -340,11 +347,7 @@ func (channel *Channel) GetModelMapping() map[string]string {
 // mapping is read during an HTTP request. Returns: the mapping or nil when it
 // is empty or malformed.
 func (channel *Channel) GetModelMappingWithContext(ctx context.Context) map[string]string {
-	if channel.ModelMapping == nil || *channel.ModelMapping == "" || *channel.ModelMapping == "{}" {
-		return nil
-	}
-	modelMapping := make(map[string]string)
-	err := json.Unmarshal([]byte(*channel.ModelMapping), &modelMapping)
+	modelMapping, err := ParseModelMapping(channel.ModelMapping)
 	if err != nil {
 		logger.FromContext(ctx).Error("failed to unmarshal model mapping for channel",
 			append(channel.Ref().Zap(), zap.Error(err))...)
@@ -416,6 +419,9 @@ func (channel *Channel) Insert() error {
 			channel.Ref())
 	}
 	channel.TestingModel = channel.NormalizeTestingModel(channel.TestingModel)
+	if err := channel.canonicalizeConfig(); err != nil {
+		return identity.Tag(errors.Wrap(err, "canonicalize new channel config"), channel.Ref())
+	}
 	if err := validateJinaChannelConfiguration(channel); err != nil {
 		return errors.Wrap(err, "validate new channel")
 	}
@@ -454,6 +460,10 @@ func (channel *Channel) UpdateWithContext(ctx context.Context) error {
 		return identity.Tag(
 			errors.Wrapf(err, "failed to normalize hidden models for channel: id=%d, name=%s", channel.Id, channel.Name),
 			channel.Ref())
+	}
+	// An empty config keeps the stored one; any other config is stored canonically.
+	if err := channel.canonicalizeConfig(); err != nil {
+		return identity.Tag(errors.Wrap(err, "canonicalize updated channel config"), channel.Ref())
 	}
 	// A client disconnect must not abort a half-applied update, so the write is detached
 	// from cancellation, but it stays bounded: the caller's deadline or
@@ -547,8 +557,17 @@ func (channel *Channel) UpdateWithContext(ctx context.Context) error {
 			return errors.Wrap(err, "validate updated channel")
 		}
 		// Keep the relay-time suspensions of retained abilities unless this write changed
-		// the upstream they were measured against.
-		if err := syncAbilitiesWithDB(tx, &persisted, !sameAbilityUpstream(&upstreamBefore, &persisted)); err != nil {
+		// the upstream they were measured against. A changed upstream also advances the
+		// revision that fences outcomes of attempts routed with an older snapshot.
+		upstreamChanged := !sameAbilityUpstream(&upstreamBefore, &persisted)
+		if upstreamChanged {
+			if err := tx.Model(&Channel{}).Where("id = ?", persisted.Id).
+				UpdateColumn("upstream_revision", gorm.Expr("upstream_revision + 1")).Error; err != nil {
+				return errors.Wrapf(err, "advance upstream revision of channel %d", persisted.Id)
+			}
+			persisted.UpstreamRevision++
+		}
+		if err := syncAbilitiesWithDB(tx, &persisted, upstreamChanged); err != nil {
 			return errors.Wrapf(err, "sync abilities for channel %d during update", persisted.Id)
 		}
 		return nil
@@ -642,25 +661,6 @@ func (channel *Channel) Delete() error {
 	return nil
 }
 
-// LoadConfig decodes stored channel settings and applies provider-specific URL
-// security policy, including when Config is empty and only BaseURL is present.
-func (channel *Channel) LoadConfig() (ChannelConfig, error) {
-	var cfg ChannelConfig
-	if channel.Config != "" {
-		if err := json.Unmarshal([]byte(channel.Config), &cfg); err != nil {
-			return cfg, identity.Tag(
-				errors.Wrapf(err, "unmarshal channel %d config", channel.Id),
-				channel.Ref())
-		}
-	}
-	if channel.Type == channeltype.Jina {
-		if err := channeltype.ValidateJinaURLs(channel.GetBaseURL(), cfg.EndpointURLs); err != nil {
-			return cfg, identity.Tag(errors.Wrap(err, "validate Jina channel configuration"), channel.Ref())
-		}
-	}
-	return cfg, nil
-}
-
 // GetSupportedEndpoints returns the effective supported endpoints for this channel.
 // If the channel has custom endpoints configured, those are returned.
 // Otherwise, the default endpoints for the channel type are returned.
@@ -683,23 +683,6 @@ func (channel *Channel) GetSupportedEndpointsWithContext(ctx context.Context) []
 	}
 	// Return nil to indicate default endpoints should be used
 	// The caller should use channeltype.DefaultEndpointNamesForChannelType(channel.Type)
-	return nil
-}
-
-// storeConfig persists the provided ChannelConfig into the serialized Config
-// column, clearing the field when the configuration is effectively empty.
-func (channel *Channel) storeConfig(cfg ChannelConfig) error {
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return identity.Tag(
-			errors.Wrapf(err, "marshal channel %d config", channel.Id),
-			channel.Ref())
-	}
-	if len(data) == 0 || string(data) == "{}" {
-		channel.Config = ""
-		return nil
-	}
-	channel.Config = string(data)
 	return nil
 }
 

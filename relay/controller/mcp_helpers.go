@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -29,7 +29,7 @@ func buildFunctionToolFromMCP(candidate mcp.ToolCandidate) (relaymodel.Tool, err
 	}
 	var schema map[string]any
 	if candidate.Tool.InputSchema != "" {
-		if err := json.Unmarshal([]byte(candidate.Tool.InputSchema), &schema); err != nil {
+		if err := mcp.DecodeJSON([]byte(candidate.Tool.InputSchema), &schema); err != nil {
 			return relaymodel.Tool{}, errors.Wrap(err, "parse mcp tool schema")
 		}
 	}
@@ -94,6 +94,24 @@ func buildToolResultMessage(callID string, result *mcp.CallToolResult) (relaymod
 	return message, nil
 }
 
+// mergeServiceTier combines the actual service tiers of two tool-round
+// receipts. Parameters: left is the accumulated receipt and right the next
+// round. It returns the tier to report and whether the merged receipt's tier is
+// unverified: either operand already was, or the rounds ran on different tiers,
+// which one tier field cannot represent. Matching ignores case and whitespace.
+func mergeServiceTier(left, right relaymodel.Usage) (string, bool) {
+	unverified := left.ServiceTierUnverified || right.ServiceTierUnverified
+	leftTier, rightTier := strings.TrimSpace(left.ServiceTier), strings.TrimSpace(right.ServiceTier)
+	switch {
+	case leftTier == "":
+		return right.ServiceTier, unverified
+	case rightTier == "" || strings.EqualFold(leftTier, rightTier):
+		return left.ServiceTier, unverified
+	default:
+		return left.ServiceTier, true
+	}
+}
+
 // mergeUsage accumulates independent upstream receipts across tool rounds.
 // Parameters: base is the owned accumulator and next is a provider snapshot.
 // Returns: merged counters or an error before mutating either operand when a
@@ -151,6 +169,7 @@ func mergeUsage(base *relaymodel.Usage, next *relaymodel.Usage) (*relaymodel.Usa
 	} else {
 		merged.BillingEstimateReason = right.BillingEstimateReason
 	}
+	merged.ServiceTier, merged.ServiceTierUnverified = mergeServiceTier(left, right)
 	cachedLeft, cachedRight := 0, 0
 	details := left.PromptTokensDetails
 	if details == nil {
@@ -448,7 +467,7 @@ func quoteMCPTierRoundQuota(c *gin.Context, meta *metalib.Meta, modelName string
 	channelModelRatio, channelCompletionRatio := getChannelRatios(c)
 	configs := getChannelModelConfigs(c)
 	provider := resolvePricingAdaptor(meta)
-	write5m, write1h, err := tierAdmissionCacheWrites(json.RawMessage(payload))
+	write5m, write1h, err := tierAdmissionCacheWritesForDispatch(c, meta, modelName, json.RawMessage(payload), promptTokens, configs, provider)
 	if err != nil {
 		return 0, 0, errors.Wrap(err, "inspect prepared MCP cache controls")
 	}
@@ -459,7 +478,7 @@ func quoteMCPTierRoundQuota(c *gin.Context, meta *metalib.Meta, modelName string
 		ChannelModelConfigs: configs, ChannelCompletionRatio: channelCompletionRatio,
 		PricingAdaptor: provider, RequestTime: meta.StartTime,
 	}
-	options := quotautil.AdmissionOptions{CacheWrite5m: write5m, CacheWrite1h: write1h, OutputCount: count}
+	options := promptCacheContractFor(meta, modelName).admissionOptions(write5m, write1h, count)
 	roundQuote, _, err := quotautil.EstimateTierAdmission(input, maxOutput, 0, options)
 	if err != nil || accumulated == nil {
 		return roundQuote, roundQuote, errors.Wrap(err, "quote prepared MCP tier round")
@@ -492,7 +511,7 @@ func quoteMCPTierRoundQuota(c *gin.Context, meta *metalib.Meta, modelName string
 			maxOutput = int(full.MaxTokens)
 		}
 		if maxOutput <= 0 {
-			full, _ = pricing.ResolveModelConfig(modelName, nil, provider, meta.StartTime)
+			full, _ = pricing.ResolveModelMetadata(modelName, provider, meta.StartTime)
 			maxOutput = int(full.MaxOutputTokens)
 		}
 	}

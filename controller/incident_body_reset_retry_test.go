@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/Laisky/zap/zapcore"
 	"github.com/Laisky/zap/zaptest/observer"
@@ -168,8 +168,8 @@ func TestIncidentBodyResetRetryRouting(t *testing.T) {
 				})}
 				recorder := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(recorder)
-				gmw.SetLogger(c, lg)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek-flash","stream":false,"max_tokens":1000,"messages":[{"role":"user","content":"synthetic incident fixture"}]}`))
+				gmw.SetLogger(c, lg)
 				c.Request.Header.Set("Content-Type", "application/json")
 				requestID := "incident-reset"
 				for key, value := range map[string]any{ctxkey.Id: 92001, ctxkey.TokenId: 92002, ctxkey.TokenName: "incident-fixture-token", ctxkey.Group: "default", ctxkey.RequestModel: incidentBodyResetModel, ctxkey.RequestId: requestID, ctxkey.TokenQuota: incidentBodyResetBalance, ctxkey.TokenQuotaUnlimited: false, ctxkey.UserObj: &dbmodel.User{Id: 92001, Quota: incidentBodyResetBalance}, ctxkey.Username: "incident-fixture-owner"} {
@@ -193,9 +193,13 @@ func TestIncidentBodyResetRetryRouting(t *testing.T) {
 					require.Zero(t, secondCalls.Load())
 					require.Equal(t, incidentBodyResetBalance-firstHold, u.Quota, "one uncertain hold, without duplicate dispatch or debit")
 					require.Len(t, rows, 1)
-					require.Equal(t, dbmodel.LogTypeProvisional, rows[0].Type)
+					// The terminal relay publishes the retained hold as a visible,
+					// estimate-flagged consume row (previously a stranded provisional row).
+					require.Equal(t, dbmodel.LogTypeConsume, rows[0].Type)
 					require.EqualValues(t, firstHold, rows[0].Quota)
-					require.Equal(t, true, rows[0].Metadata[dbmodel.LogMetadataKeyProvisional])
+					require.Equal(t, true, rows[0].Metadata["billing_estimated"])
+					require.Contains(t, rows[0].Metadata["billing_estimate_reason"], "retained_reservation_")
+					require.Equal(t, u.UsedQuota, firstHold, "used quota must account for the retained hold")
 					selection := logs.FilterMessage("relay retry exhausted: no alternative channel available").All()
 					require.Len(t, selection, 1)
 					require.Equal(t, "strict_priority", selection[0].ContextMap()["retry_selection_policy"])

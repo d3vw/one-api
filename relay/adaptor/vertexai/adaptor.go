@@ -5,7 +5,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/Laisky/errors/v2"
@@ -17,9 +16,11 @@ import (
 	"github.com/Laisky/one-api/relay/adaptor/anthropic"
 	nativegemini "github.com/Laisky/one-api/relay/adaptor/gemini"
 	"github.com/Laisky/one-api/relay/adaptor/geminiOpenaiCompatible"
+	"github.com/Laisky/one-api/relay/adaptor/openai_compatible"
 	vertexaiClaude "github.com/Laisky/one-api/relay/adaptor/vertexai/claude"
 	"github.com/Laisky/one-api/relay/adaptor/vertexai/deepseek"
 	"github.com/Laisky/one-api/relay/adaptor/vertexai/imagen"
+	"github.com/Laisky/one-api/relay/adaptor/vertexai/maas"
 	"github.com/Laisky/one-api/relay/adaptor/vertexai/openai"
 	"github.com/Laisky/one-api/relay/adaptor/vertexai/qwen"
 	"github.com/Laisky/one-api/relay/adaptor/vertexai/veo"
@@ -76,6 +77,9 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, request *model.ImageReques
 // mapped model (Gemini, Claude, partner models). It returns an error when the
 // model has no sub-adaptor or conversion fails.
 func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.GeneralOpenAIRequest) (any, error) {
+	if request == nil {
+		return nil, errors.New("request is nil")
+	}
 	meta := meta.GetByContext(c)
 
 	adaptor := GetAdaptor(meta.ActualModelName)
@@ -84,7 +88,13 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 	}
 
 	converted, err := adaptor.ConvertRequest(c, relayMode, request)
-	return converted, errors.WithStack(err)
+	if err == nil {
+		err = configureVertexGoogleRequest(meta.ActualModelName, request, converted)
+	}
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return converted, nil
 }
 
 // ConvertClaudeRequest converts a Claude Messages request through the Vertex
@@ -112,108 +122,40 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, request *model.ClaudeRequ
 		if err != nil {
 			return nil, err
 		}
-		return adaptor.ConvertRequest(c, relaymode.ChatCompletions, converted)
+		native, err := adaptor.ConvertRequest(c, relaymode.ChatCompletions, converted)
+		if err == nil {
+			err = configureVertexGoogleRequest(meta.ActualModelName, converted, native)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return native, nil
 	}
 
-	// Convert Claude Messages API request to OpenAI format first
+	// Convert the Claude Messages request to Chat Completions for the managed
+	// open models (DeepSeek, GPT-OSS, Qwen, MaaS), sharing the message, tool,
+	// and tool_choice conversion of OpenAI-compatible adaptors so tool history
+	// survives and no empty system message or null stop reaches the provider.
 	openaiRequest := &model.GeneralOpenAIRequest{
 		Model:       request.Model,
 		MaxTokens:   request.MaxTokens,
 		Temperature: request.Temperature,
 		TopP:        request.TopP,
 		Stream:      request.Stream != nil && *request.Stream,
-		Stop:        request.StopSequences,
 		Thinking:    request.Thinking,
 	}
-
-	// Add system message if present
-	if request.System != "" {
-		systemMessage := model.Message{
-			Role:    "system",
-			Content: request.System,
-		}
-		openaiRequest.Messages = append(openaiRequest.Messages, systemMessage)
+	if len(request.StopSequences) > 0 {
+		openaiRequest.Stop = request.StopSequences
 	}
-
-	// Convert messages
+	if system := openai_compatible.ClaudeSystemText(request.System); system != "" {
+		openaiRequest.Messages = append(openaiRequest.Messages, model.Message{Role: "system", Content: system})
+	}
 	for _, msg := range request.Messages {
-		openaiMessage := model.Message{
-			Role: msg.Role,
-		}
-
-		// Convert content based on type
-		switch content := msg.Content.(type) {
-		case string:
-			// Simple string content
-			openaiMessage.Content = content
-		case []any:
-			// Structured content blocks - convert to OpenAI format
-			var contentParts []model.MessageContent
-			for _, block := range content {
-				if blockMap, ok := block.(map[string]any); ok {
-					if blockType, exists := blockMap["type"]; exists {
-						switch blockType {
-						case "text":
-							if text, exists := blockMap["text"]; exists {
-								if textStr, ok := text.(string); ok {
-									contentParts = append(contentParts, model.MessageContent{
-										Type: "text",
-										Text: &textStr,
-									})
-								}
-							}
-						case "image":
-							if source, exists := blockMap["source"]; exists {
-								if sourceMap, ok := source.(map[string]any); ok {
-									if mediaType, exists := sourceMap["media_type"]; exists {
-										if data, exists := sourceMap["data"]; exists {
-											if mediaTypeStr, ok := mediaType.(string); ok {
-												if dataStr, ok := data.(string); ok {
-													imageURL := fmt.Sprintf("data:%s;base64,%s", mediaTypeStr, dataStr)
-													contentParts = append(contentParts, model.MessageContent{
-														Type: "image_url",
-														ImageURL: &model.ImageURL{
-															Url: imageURL,
-														},
-													})
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			if len(contentParts) > 0 {
-				openaiMessage.Content = contentParts
-			}
-		}
-
-		openaiRequest.Messages = append(openaiRequest.Messages, openaiMessage)
+		openaiRequest.Messages = append(openaiRequest.Messages, openai_compatible.ConvertClaudeMessageToChat(msg)...)
 	}
-
-	// Convert tools if present
-	if len(request.Tools) > 0 {
-		var tools []model.Tool
-		for _, claudeTool := range request.Tools {
-			tool := model.Tool{
-				Type: "function",
-				Function: &model.Function{
-					Name:        claudeTool.Name,
-					Description: claudeTool.Description,
-					Parameters:  claudeTool.InputSchema.(map[string]any),
-				},
-			}
-			tools = append(tools, tool)
-		}
-		openaiRequest.Tools = tools
-	}
-
-	// Convert tool choice if present
+	openaiRequest.Tools = openai_compatible.ConvertClaudeToolsToChat(request.Tools)
 	if request.ToolChoice != nil {
-		openaiRequest.ToolChoice = request.ToolChoice
+		openaiRequest.ToolChoice = openai_compatible.ConvertClaudeToolChoiceToChat(request.ToolChoice)
 	}
 
 	// Mark this as a Claude Messages conversion for response handling
@@ -242,22 +184,11 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Met
 	return adaptor.DoResponse(c, resp, meta)
 }
 
-// GetModelList returns configuration suggestions, not an upstream entitlement
-// allowlist. Parameters: none. Returns: published IDs, including Live models;
-// administrators may also configure IDs outside this bundled catalog.
+// GetModelList returns current, protocol-compatible Vertex model suggestions.
+// Parameters: none. Returns: an independent catalog, not an entitlement allowlist;
+// legacy dispatch, existing pricing, and administrator model mappings are retained.
 func (a *Adaptor) GetModelList() []string {
-	var models []string
-	models = append(models, adaptor.GetModelListFromPricing(vertexaiClaude.ModelRatios)...)
-	models = append(models, adaptor.GetModelListFromPricing(imagen.ModelRatios)...)
-	models = append(models, adaptor.GetModelListFromPricing(geminiOpenaiCompatible.ModelRatios)...)
-	models = append(models, adaptor.GetModelListFromPricing(veo.ModelRatios)...)
-	models = append(models, adaptor.GetModelListFromPricing(deepseek.ModelRatios)...)
-	models = append(models, adaptor.GetModelListFromPricing(openai.ModelRatios)...)
-	models = append(models, adaptor.GetModelListFromPricing(qwen.ModelRatios)...)
-	// Vertex's public Live overview also lists these backend-specific IDs.
-	models = append(models, "gemini-live-2.5-flash-native-audio", "gemini-3.5-transcribe-live-preview")
-	slices.Sort(models)
-	return slices.Compact(models)
+	return vertexModelSuggestions()
 }
 
 // GetChannelName returns the channel display name.
@@ -282,8 +213,10 @@ func (a *Adaptor) GetDefaultModelPricing() map[string]adaptor.ModelConfig {
 	maps.Copy(pricing, imagen.ModelRatios)
 
 	// Ordinary Gemini models retain their shared defaults. Developer Live
-	// prices are not Vertex prices; those IDs remain selectable above and use
-	// administrator-owned channel rates rather than fabricated defaults.
+	// prices are not Vertex prices: Live-only IDs take Vertex's own tariffs
+	// (VertexLiveModelConfigs) or administrator-owned channel rates.
+	// Vertex-owned Gemini 4 tariffs (including Carbon's gross Standard price)
+	// come from VertexGoogleModelConfigs below, which replaces these entries.
 	for name, cfg := range geminiOpenaiCompatible.ModelRatios {
 		if !adaptor.IsLiveOnlyGoogleModel(name) {
 			if geminiOpenaiCompatible.IsGeminiNanoBanana21Model(name) {
@@ -294,6 +227,12 @@ func (a *Adaptor) GetDefaultModelPricing() map[string]adaptor.ModelConfig {
 			pricing[name] = geminiOpenaiCompatible.NativeGeminiModelConfig(name, cfg)
 		}
 	}
+
+	maps.Copy(pricing, VertexGoogleModelConfigs())
+	// Live-only models bill at Vertex's own published Live tariffs, never at
+	// the Developer API catalog skipped above.
+	maps.Copy(pricing, VertexLiveModelConfigs())
+	maps.Copy(pricing, maas.ModelRatios)
 
 	// Import Veo models from veo subadaptor
 	maps.Copy(pricing, veo.ModelRatios)
@@ -368,11 +307,14 @@ const (
 	EndpointTypeVeo
 	EndpointTypeClaude
 	EndpointTypeGemini
+	EndpointTypeMaaS
 )
 
 // getModelEndpointType determines the endpoint type based on model name
 func getModelEndpointType(modelName string) ModelEndpointType {
 	switch {
+	case isManagedOpenModel(modelName):
+		return EndpointTypeMaaS
 	case isDeepSeekModel(modelName):
 		return EndpointTypeDeepSeek
 	case isOpenAIModel(modelName):
@@ -401,6 +343,8 @@ func (a *Adaptor) GetRequestURL(meta *meta.Meta) (string, error) {
 	endpointType := getModelEndpointType(meta.ActualModelName)
 
 	switch endpointType {
+	case EndpointTypeMaaS:
+		return a.buildMaaSURL(meta)
 	case EndpointTypeDeepSeek:
 		return a.buildDeepSeekURL(meta)
 	case EndpointTypeOpenAI:
@@ -581,6 +525,8 @@ func isDeepSeekModel(model string) bool {
 // Different DeepSeek models use different endpoints and regions.
 func getDeepSeekEndpointConfig(model string) (baseHost, defaultRegion string) {
 	switch model {
+	case "deepseek-ai/deepseek-v4.1-flash-maas":
+		return "aiplatform.googleapis.com", "global"
 	case "deepseek-ai/deepseek-r1-0528-maas":
 		// DeepSeek R1 uses us-central1 endpoint
 		return "us-central1-aiplatform.googleapis.com", "us-central1"

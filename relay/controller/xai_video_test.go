@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -65,8 +65,8 @@ func xaiVideoContext(t *testing.T, method, path, body, base string, balance int6
 	requestID := fmt.Sprintf("xv-%x", hash[:10])
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	gmw.SetLogger(c, logger.Logger)
 	c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+	gmw.SetLogger(c, logger.Logger)
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request.Header.Set("Authorization", "Bearer xai-fixture-key")
 	for key, value := range map[string]any{

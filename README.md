@@ -123,6 +123,7 @@ The original author stopped maintaining the project, leaving critical PRs and ne
       - [Support GCP Vertex gloabl region and gemini-2.5-pro-preview-06-05](#support-gcp-vertex-gloabl-region-and-gemini-25-pro-preview-06-05)
       - [Support gemini-2.5-flash-image-preview \& imagen-4 series](#support-gemini-25-flash-image-preview--imagen-4-series)
       - [Support gemini-3 family](#support-gemini-3-family)
+      - [Support Gemini Live (native WebSocket)](#support-gemini-live-native-websocket)
       - [Deprecated Models](#deprecated-models-1)
     - [OpenCode Support](#opencode-support)
     - [AWS Features](#aws-features)
@@ -207,6 +208,8 @@ one-api can send verification, password reset, quota reminder, and operator noti
 - `EMAIL_PROVIDER=smtp` forces the SMTP backend.
 - `EMAIL_PROVIDER=resend` forces the Resend backend and requires `RESEND_API_KEY`.
 - Leaving `EMAIL_PROVIDER` empty enables auto mode: one-api uses Resend when `RESEND_API_KEY` is configured, otherwise it falls back to SMTP.
+
+Recipient and sender addresses must be bare email addresses (`a@example.com`, several recipients separated by `;`); they are parsed and re-serialized before any header is written, and a display-name form such as `Admin <a@example.com>` or a value containing a line break is refused. Set the SMTP "From" address explicitly when your SMTP account name is not an email address (for example SendGrid's `apikey` login); otherwise sending fails with `invalid SMTP sender address` before connecting. The system name used as the sender display name must not contain line breaks.
 
 When `RESEND_API_KEY` or `EMAIL_PROVIDER` is set as a non-empty environment variable, that environment value is authoritative during startup, periodic option sync, and runtime option updates. A saved or cleared database option will not override it. To manage these values from the admin UI instead, remove the corresponding environment variable and restart the service.
 
@@ -1324,6 +1327,13 @@ To use it:
 #### Support gemini-3 family
 
 Support gemini-3.1-pro-preview / gemini-3.1-pro-preview-customtools / ~~gemini-3-pro-preview~~ (retired 2026-03-09) / ~~gemini-3-pro-image-preview~~ (retired 2026-06-25) / gemini-3-flash-preview / ~~gemini-3.1-flash-image-preview~~ (retired 2026-06-25) / ~~gemini-3.1-flash-lite-preview~~ (retired 2026-05-25)
+
+#### Support Gemini Live (native WebSocket)
+
+Native Live sessions on `/v1/realtime`, billed per modality from provider receipts ([docs/gemini-live.md](docs/gemini-live.md)):
+
+- Gemini Developer API: gemini-3.8-live / gemini-3.8-live-extended-thinking / gemini-3.1-flash-live-preview / gemini-3.5-live-translate-preview / gemini-3.5-transcribe-live
+- Vertex AI: gemini-3.8-live / gemini-live-2.5-flash-native-audio (retires 2026-12-13) / gemini-3.5-live-translate-preview / gemini-3.5-transcribe-live
 
 #### Deprecated Models
 

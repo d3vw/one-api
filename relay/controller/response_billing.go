@@ -6,7 +6,7 @@ import (
 	"net/http"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -46,13 +46,22 @@ func preConsumeResponseAPIQuota(
 		if errors.Is(tierErr, errResponseContinuationStoreUnavailable) {
 			return 0, openai.ErrorWrapper(tierErr, codeStateStoreUnavailable, http.StatusServiceUnavailable)
 		}
+		if apiErr, ok := unbillableRequestControlError(tierErr); ok {
+			return 0, apiErr
+		}
 		return 0, openai.ErrorWrapper(tierErr, "invalid_response_tier_quote", http.StatusBadRequest)
 	}
 	if tiered {
 		return reservePaidRequestQuota(c, meta, saturatingQuotaAdd(tierQuote, tooling.ConservativeDeepSeekToolQuota(c)), "response_api_preconsume")
 	}
 	ctx := gmw.Ctx(c)
-	baseQuota := saturatingQuotaAdd(calculateResponseAPIPreconsumeQuota(promptTokens, responseAPIRequest.MaxOutputTokens, inputRatio, outputRatio, background), tooling.ConservativeDeepSeekToolQuota(c))
+	cfg, _ := pricing.ResolveModelConfigRatioOnly(responseAPIRequest.Model, getChannelModelConfigs(c), resolvePricingAdaptor(meta), meta.StartTime)
+	promptRate := quotautil.FlatAdmissionPromptRate(inputRatio, c.GetFloat64(ctxkey.ChannelRatio), cfg)
+	baseQuota := calculateResponseAPIPreconsumeQuota(promptTokens, responseAPIRequest.MaxOutputTokens, inputRatio, promptRate, outputRatio, background)
+	if baseQuota < 0 && promptRate > inputRatio {
+		return 0, openai.ErrorWrapper(errors.New("flat cache admission quote exceeds quota range"), "invalid_request_quota", http.StatusBadRequest)
+	}
+	baseQuota = saturatingQuotaAdd(baseQuota, tooling.ConservativeDeepSeekToolQuota(c))
 	// This reservation prices tokens itself, so validate catalog media contracts
 	// here too: unresolved tariffs and per-generation models fail before dispatch.
 	if _, tariffErr := mediaTariffAdmission(c, meta, baseQuota, "response_api_preconsume"); tariffErr != nil {
@@ -82,15 +91,28 @@ func preConsumeResponseAPIQuota(
 	return baseQuota, nil
 }
 
-// calculateResponseAPIPreconsumeQuota calculates the estimated quota to pre-consume for Response API requests
-func calculateResponseAPIPreconsumeQuota(promptTokens int, maxOutputTokens *int, inputRatio float64, outputRatio float64, background bool) int64 {
+// calculateResponseAPIPreconsumeQuota prices flat Responses admission. inputRatio
+// is the normal rate, promptRate prices input with unknown cache composition,
+// and outputRatio and the background floor retain the existing output allowance.
+func calculateResponseAPIPreconsumeQuota(promptTokens int, maxOutputTokens *int, inputRatio, promptRate, outputRatio float64, background bool) int64 {
+	premium := promptTokens > 0 && promptRate > inputRatio
 	promptQuota := float64(promptTokens) * inputRatio
+	if premium {
+		promptQuota = float64(promptTokens) * promptRate
+	}
 	completionQuota := 0.0
 	if maxOutputTokens != nil {
 		completionQuota = float64(*maxOutputTokens) * outputRatio
 	}
 
-	baseQuota := int64(promptQuota + completionQuota)
+	cost := promptQuota + completionQuota
+	baseQuota := int64(cost)
+	if premium {
+		baseQuota = roundFlatCacheAdmissionCost(cost)
+		if baseQuota < 0 {
+			return -1
+		}
+	}
 	if inputRatio != 0 && baseQuota <= 0 {
 		baseQuota = 1
 	}
@@ -209,7 +231,7 @@ func postConsumeResponseAPIQuota(ctx context.Context,
 	traceId := billingID.traceID
 	if meta.TokenId > 0 && meta.UserId > 0 && meta.ChannelId > 0 {
 		toolSummary := billingID.toolSummary
-		metadata := billingEstimateMetadata(model.AppendCacheWriteTokensMetadata(nil, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens), usage.BillingEstimateReason)
+		metadata := reportedCostFloorMetadata(billingEstimateMetadata(model.AppendCacheWriteTokensMetadata(nil, usage.CacheWrite5mTokens, usage.CacheWrite1hTokens), usage.BillingEstimateReason), usage, computeResult)
 		if settledAtEstimate {
 			if metadata == nil {
 				metadata = model.LogMetadata{}
@@ -246,7 +268,7 @@ func postConsumeResponseAPIQuota(ctx context.Context,
 			RequestId:          requestId,
 			TraceId:            traceId,
 			ProvisionalLogId:   provisionalLogId,
-			UserAPIFormat:      resolveUserAPIFormat(meta.Mode),
+			UserAPIFormat:      resolveMetaUserAPIFormat(meta),
 			UpstreamAPIFormat:  apitype.String(meta.APIType),
 			UpstreamEndpoint:   meta.UpstreamRequestURL,
 			ToolUsageSummary:   toolSummary,

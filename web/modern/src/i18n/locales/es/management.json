@@ -77,9 +77,9 @@
         },
         "heading": "Configuración de Azure OpenAI",
         "version": {
-          "help": "Versión de API predeterminada utilizada cuando la solicitud no especifica una (ej. 2024-03-01-preview).",
+          "help": "Versión de API que este canal envía a Azure como parámetro de consulta api-version (ej. 2024-03-01-preview).",
           "label": "Versión de API",
-          "note": "Predeterminado: 2024-03-01-preview. Esto puede ser anulado por los parámetros de consulta de la solicitud.",
+          "note": "Predeterminado: 2024-03-01-preview. Los parámetros de consulta de la solicitud del cliente no pueden anularla; los modelos o1, o3, o4 y los que solo admiten Responses usan la versión que requieren.",
           "placeholder": "2024-03-01-preview",
           "warning_label": "Importante:",
           "warning_text": "El nombre del modelo debe ser tu nombre de implementación, no el nombre original del modelo."
@@ -353,6 +353,9 @@
         "clear_all": "Borrar todo",
         "copy_title": "Haz clic para copiar el nombre del modelo",
         "custom_placeholder": "Agregar modelo personalizado...",
+        "defaults_retry": "Reintentar",
+        "defaults_unavailable": "No se pudieron cargar las sugerencias de modelos predeterminados, por lo que Rellenar no añade nada. Vuelve a intentarlo para cargarlas.",
+        "defaults_unavailable_title": "Modelos predeterminados no disponibles",
         "fill_all": "Rellenar todos los modelos compatibles ({{count}})",
         "fill_related": "Rellenar modelos relacionados ({{count}})",
         "help": "Modelos disponibles a través de este canal. Deja vacío para permitir todos los modelos del proveedor. Usa los botones para rellenar modelos relacionados/todos; se eliminan los duplicados.",
@@ -405,8 +408,18 @@
         "confirm": "Guardar de todos modos",
         "description": "Las siguientes claves de Model Mapping no están en Modelos Soportados. Las solicitudes a estos alias serán rechazadas por el enrutador aunque el mapeo se guarde:",
         "hint": "Corrige cada entrada o guarda de todos modos para mantener el mapeo tal cual.",
+        "pricing_description": "Las solicitudes a los siguientes modelos serán rechazadas hasta que este canal les asigne precio en Configuraciones de modelos:",
+        "pricing_hint": "Añade ahora los precios que faltan, o guarda de todos modos y asigna precio a estos modelos antes de enviarles tráfico.",
+        "pricing_requirement": {
+          "image_price_per_image_usd": "Asigna un precio a los tokens de salida de imagen de este modelo (ratio y completion_ratio) para que se derive la reserva por imagen predeterminada, o define un image.price_per_image_usd positivo.",
+          "live_tariff": "Define los precios de Live: ratio y completion_ratio positivos, y las ratios de prompt y completion de audio para los modelos que responden en audio. El prompt_ratio de imagen es opcional; sin él, las imágenes se facturan a la tarifa de entrada de audio.",
+          "tariff_supplement": "Define los precios de caché que exige este proveedor: cached_input_ratio y, cuando se requieran, cache_write_5m_ratio y cache_write_1h_ratio.",
+          "token_tariff": "Define ratio y completion_ratio positivos, incluidos todos los tramos."
+        },
         "target_description": "Los siguientes destinos de Model Mapping no se reconocen como modelos para este canal. El proveedor upstream puede rechazar estas solicitudes:",
-        "title": "Model Mapping tiene entradas sospechosas"
+        "title": "Model Mapping tiene entradas sospechosas",
+        "title_combined": "Revisa la configuración del canal antes de guardar",
+        "title_pricing": "Algunos modelos necesitan precios del canal"
       },
       "spark": {
         "api_key": {
@@ -528,6 +541,7 @@
         "mapping_targets_not_recognized": "Estos destinos de mapeo no se reconocen como modelos de este canal: {{entries}}",
         "model_configs_message": "Las configuraciones de modelos son inválidas.",
         "model_configs_title": "Configuraciones inválidas",
+        "model_configs_unrecognized_keys": "El modelo \"{{model}}\" no tiene claves de configuración reconocidas (desconocidas: {{keys}})",
         "model_mapping_invalid": "El mapeo de modelos tiene un JSON inválido.",
         "model_mapping_invalid_entries": "Estas entradas de Model Mapping tienen valores vacíos o no de tipo string: {{keys}}",
         "model_mapping_parse_error": "El JSON de Model Mapping es inválido: {{error}}",
@@ -917,7 +931,10 @@
         },
         "title": "Crear usuario",
         "validation": {
+          "password_max_bytes": "La contraseña debe ocupar como máximo {{count}} bytes en UTF-8",
+          "password_max": "La contraseña debe tener como máximo {{count}} caracteres.",
           "password_min": "La contraseña debe tener al menos {{count}} caracteres.",
+          "username_max": "El nombre de usuario debe tener como máximo {{count}} caracteres.",
           "username_required": "Introduce un nombre de usuario."
         }
       },
@@ -1060,6 +1077,10 @@
         "error_title": "Error de validación",
         "fix_fields": "Por favor corrige los campos resaltados.",
         "group_required": "El grupo es obligatorio",
+        "password_max_bytes": "La contraseña debe ocupar como máximo {{count}} bytes en UTF-8",
+        "password_max": "La contraseña debe tener como máximo {{count}} caracteres",
+        "password_min": "La contraseña debe tener al menos {{count}} caracteres",
+        "password_required": "La contraseña es obligatoria",
         "quota_min": "La cuota no puede ser negativa",
         "username_max": "El nombre de usuario debe tener como máximo 30 caracteres",
         "username_min": "El nombre de usuario debe tener al menos 3 caracteres"

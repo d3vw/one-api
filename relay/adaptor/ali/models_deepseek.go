@@ -1,14 +1,28 @@
 package ali
 
-import "github.com/Laisky/one-api/relay/adaptor"
+import (
+	"github.com/Laisky/one-api/relay/adaptor"
+)
 
-// deepseekModels returns the deepseek model defaults for ali.
-// It takes no arguments and returns independently owned, directly editable Go configurations.
+// deepseekModels returns independently owned deepseek defaults for ali.
+// It takes no arguments and returns the complete family catalog.
+// Source: https://help.aliyun.com/zh/model-studio/model-pricing
+// Additional model and cache sources checked 2026-11-16:
+// https://help.aliyun.com/zh/model-studio/context-cache
+// https://help.aliyun.com/zh/model-studio/qwen-api-via-dashscope
+// Cache rule (checked 2026-11-24): deepseek-v3.2 and deepseek-v4-flash carried
+// the 上下文缓存 tag and a 20%-of-input hit price before their 2026-10-10
+// retirement. deepseek-r1, deepseek-v3 and deepseek-v3.1 were listed for
+// implicit cache but never tagged on the price list, so their discount is
+// ambiguous and cache hits bill as input (never under-bill). Sources:
+// https://web.archive.org/web/20261006125822/https://help.aliyun.com/zh/model-studio/model-pricing
+// https://web.archive.org/web/20260827135845/https://help.aliyun.com/zh/model-studio/context-cache
 func deepseekModels() map[string]adaptor.ModelConfig {
 	return map[string]adaptor.ModelConfig{
 		"deepseek-r1": {
 			Ratio:                       nativeRate(4),
 			CompletionRatio:             4,
+			CachedInputRatio:            nativeRate(0.8),
 			ContextLength:               16384,
 			MaxOutputTokens:             16384,
 			InputModalities:             []string{"text"},
@@ -121,6 +135,7 @@ func deepseekModels() map[string]adaptor.ModelConfig {
 		"deepseek-v3": {
 			Ratio:                       nativeRate(2),
 			CompletionRatio:             4,
+			CachedInputRatio:            nativeRate(0.4),
 			ContextLength:               131072,
 			MaxOutputTokens:             8192,
 			InputModalities:             []string{"text"},
@@ -208,10 +223,15 @@ func deepseekModels() map[string]adaptor.ModelConfig {
 			},
 			Description: "deepseek-v4-flash-0731 on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
 		},
+		// Alibaba lists deepseek-v4-pro for implicit cache but states its hit
+		// price is NOT the usual 20% of input and publishes it only in the
+		// console (https://help.aliyun.com/zh/model-studio/context-cache, checked
+		// 2026-11-24). An unpublished rate cannot be confirmed, so cache hits
+		// bill as input (never under-bill); configure the console rate as a
+		// channel override.
 		"deepseek-v4-pro": {
 			Ratio:                       nativeRate(12),
 			CompletionRatio:             2,
-			CachedInputRatio:            0.17142857142857143,
 			ContextLength:               1000000,
 			MaxOutputTokens:             393216,
 			InputModalities:             []string{"text"},
@@ -260,6 +280,72 @@ func deepseekModels() map[string]adaptor.ModelConfig {
 			},
 			},
 			Description: "deepseek-v4.1-flash on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"deepseek-v4.1-flash-1017": {
+			Ratio: nativeRate(1), CompletionRatio: 4, CachedInputRatio: nativeRate(.02),
+			InputModalities: []string{"text"}, OutputModalities: []string{"text"},
+			SupportedFeatures: []string{"reasoning"}, SupportedSamplingParameters: []string{"max_tokens"},
+			TimeWindows: []adaptor.TimeWindow{{
+				Name: "beijing-peak", TimeZone: "Asia/Shanghai",
+				Ranges:  []adaptor.ClockRange{{Start: "08:00", End: "22:00"}},
+				Overlay: adaptor.ModelConfig{Ratio: nativeRate(2), CompletionRatio: 4, CachedInputRatio: nativeRate(.04)},
+			}},
+			Description: "Alibaba-deployed DeepSeek V4.1 Flash 1017, Beijing tariff. CNY/M input/cache/output is 2/0.04/8 from 08:00 to 22:00 Asia/Shanghai, otherwise 1/0.02/4. Native Ali forwards text only; direct DeepSeek USD tariffs, holidays and tool protocols do not apply.",
+		},
+		"siliconflow/deepseek-r1-0528": {
+			Ratio:           nativeRate(4),
+			CompletionRatio: 4,
+			Description:     "siliconflow/deepseek-r1-0528 on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"siliconflow/deepseek-v3-0324": {
+			Ratio:           nativeRate(2),
+			CompletionRatio: 4,
+			Description:     "siliconflow/deepseek-v3-0324 on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"siliconflow/deepseek-v3.1-terminus": {
+			Ratio:           nativeRate(4),
+			CompletionRatio: 3,
+			Description:     "siliconflow/deepseek-v3.1-terminus on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"siliconflow/deepseek-v3.2": {
+			Ratio:           nativeRate(2),
+			CompletionRatio: 1.5,
+			Description:     "siliconflow/deepseek-v3.2 on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"vanchin/deepseek-r1": {
+			Ratio:           nativeRate(4),
+			CompletionRatio: 4,
+			Description:     "vanchin/deepseek-r1 on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"vanchin/deepseek-v3": {
+			Ratio:           nativeRate(2),
+			CompletionRatio: 4,
+			Description:     "vanchin/deepseek-v3 on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"vanchin/deepseek-v3.1-terminus": {
+			Ratio:           nativeRate(4),
+			CompletionRatio: 3,
+			Description:     "vanchin/deepseek-v3.1-terminus on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"vanchin/deepseek-v3.2-think": {
+			Ratio:           nativeRate(2),
+			CompletionRatio: 1.5,
+			Description:     "vanchin/deepseek-v3.2-think on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"vanchin/deepseek-v4-pro": {
+			Ratio:           nativeRate(12),
+			CompletionRatio: 2,
+			Description:     "vanchin/deepseek-v4-pro on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"vanchin/deepseek-v4-pro-0813": {
+			Ratio:           nativeRate(9),
+			CompletionRatio: 3,
+			Description:     "vanchin/deepseek-v4-pro-0813 on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
+		},
+		"vanchin/deepseek-v4.1-flash": {
+			Ratio:           nativeRate(2),
+			CompletionRatio: 4,
+			Description:     "vanchin/deepseek-v4.1-flash on ali; official catalog snapshot 2026-09-24. Provider access and deployment configuration remain administrator-controlled.",
 		},
 	}
 }

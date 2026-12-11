@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Laisky/errors/v2"
@@ -311,14 +310,6 @@ func CacheGetGroupModelsV2(ctx context.Context, group string) (models []dto.Enab
 	return models, nil
 }
 
-var group2model2channels map[string]map[string][]*Channel
-
-// channelId2channel is the id -> channel snapshot rebuilt by InitChannelCache.
-// Guarded by channelSyncLock. It makes channel log enrichment free for code that
-// holds only an integer channel id. It contains ENABLED channels only.
-var channelId2channel map[int]*Channel
-var channelSyncLock sync.RWMutex
-
 func InitChannelCache() {
 	if err := InitChannelCacheContext(context.Background()); err != nil {
 		logger.Logger.Error("failed to sync channels from database", zap.Error(err))
@@ -334,6 +325,8 @@ func InitChannelCache() {
 // Return values:
 //   - error: wrapped query failure.
 func InitChannelCacheContext(ctx context.Context) error {
+	abilitySnapshotLock.Lock()
+	defer abilitySnapshotLock.Unlock()
 	newChannelId2channel := make(map[int]*Channel)
 	var channels []*Channel
 	if err := DB.WithContext(ctx).Where("status = ?", ChannelStatusEnabled).Find(&channels).Error; err != nil {
@@ -343,26 +336,32 @@ func InitChannelCacheContext(ctx context.Context) error {
 		newChannelId2channel[channel.Id] = channel
 	}
 
+	startSeq := beginAbilityDeadlineSnapshot()
 	var allAbilities []*Ability
 	if err := DB.WithContext(ctx).Find(&allAbilities).Error; err != nil {
 		return errors.Wrap(err, "list abilities for cache")
 	}
 
-	// Filter abilities: must be enabled and not currently suspended
-	// And create a quick lookup map for valid abilities
-	// key: "group:model:channelId"
-	validAbilityMap := make(map[string]bool)
-	now := time.Now()
+	// Keep enabled abilities, including cooling ones, so expiry needs no rebuild:
+	// suspension deadlines are checked when routing rather than dropping abilities.
+	// ability.Enabled mirrors channel.Status (maintained by AddAbilities/UpdateAbilities).
+	validAbilities := make(map[cachedAbilityKey]struct{}, len(allAbilities))
+	// Every enabled ability is observed, with or without a deadline, so a lift
+	// committed since this process last published replaces the stale deadline.
+	observedDeadlines := make(map[cachedAbilityKey]cachedAbilityDeadline, len(allAbilities))
 	for _, ability := range allAbilities {
-		// Ensure the ability corresponds to an enabled channel (via ability.Enabled flag)
-		// and is not currently suspended.
-		// The ability.Enabled should have been set correctly based on channel.Status during AddAbilities/UpdateAbilities.
-		if ability.Enabled && (ability.SuspendUntil == nil || ability.SuspendUntil.Before(now)) {
-			// Check if the channel itself is in our list of enabled channels
-			if _, channelExists := newChannelId2channel[ability.ChannelId]; channelExists {
-				key := fmt.Sprintf("%s:%s:%d", ability.Group, ability.Model, ability.ChannelId)
-				validAbilityMap[key] = true
-			}
+		if !ability.Enabled {
+			continue
+		}
+		key := cachedAbilityKey{ability.Group, ability.Model, ability.ChannelId}
+		observed := cachedAbilityDeadline{revision: ability.CooldownRevision}
+		if deadline := abilityEffectiveDeadline(ability); deadline != nil {
+			observed.until = *deadline
+		}
+		observedDeadlines[key] = observed
+		// The ability must also belong to a channel in the enabled-channel snapshot.
+		if _, channelExists := newChannelId2channel[ability.ChannelId]; channelExists {
+			validAbilities[key] = struct{}{}
 		}
 	}
 
@@ -379,8 +378,7 @@ func InitChannelCacheContext(ctx context.Context) error {
 			}
 			for _, modelName := range channelModels {
 				// Check if this specific ability (group, model, channel.Id) is in our valid map
-				abilityKey := fmt.Sprintf("%s:%s:%d", groupName, modelName, channel.Id)
-				if _, isValidAbility := validAbilityMap[abilityKey]; isValidAbility {
+				if _, isValidAbility := validAbilities[cachedAbilityKey{groupName, modelName, channel.Id}]; isValidAbility {
 					if _, ok := newGroup2model2channels[groupName][modelName]; !ok {
 						newGroup2model2channels[groupName][modelName] = make([]*Channel, 0)
 					}
@@ -403,6 +401,7 @@ func InitChannelCacheContext(ctx context.Context) error {
 
 	channelSyncLock.Lock()
 	group2model2channels = newGroup2model2channels
+	cachedAbilitySuspensions = mergeAbilityDeadlineSnapshotLocked(observedDeadlines, startSeq)
 	channelId2channel = newChannelId2channel
 	channelSyncLock.Unlock()
 	logger.Logger.Info("channels synced from database, considering suspensions")
@@ -475,21 +474,27 @@ func SyncChannelCacheContext(ctx context.Context, frequency int) {
 	}
 }
 
+// GetChannelsFromCache returns a caller-owned slice of the cached channels that
+// can currently serve (group, model), in priority order, excluding abilities that
+// are cooling down.
+//
+// Parameters:
+//   - group, model: the exact routing pool.
+//
+// Return values:
+//   - []*Channel: the routable channels.
+//   - error: when the memory cache is disabled or no channel is routable.
 func GetChannelsFromCache(group string, model string) ([]*Channel, error) {
 	if !config.MemoryCacheEnabled {
 		return nil, errors.New("MemoryCache is disabled")
 	}
+	now := time.Now().UTC()
 	channelSyncLock.RLock()
-	channelsFromCache := group2model2channels[group][model]
-	if len(channelsFromCache) == 0 {
-		channelSyncLock.RUnlock()
+	candidateChannels, _ := routableCachedChannelsLocked(group, model, nil, now)
+	channelSyncLock.RUnlock()
+	if len(candidateChannels) == 0 {
 		return nil, errors.New("channel not found in memory cache")
 	}
-
-	candidateChannels := make([]*Channel, len(channelsFromCache))
-	copy(candidateChannels, channelsFromCache)
-	channelSyncLock.RUnlock()
-
 	return candidateChannels, nil
 }
 
@@ -507,39 +512,20 @@ func CacheGetRandomSatisfiedChannelWithContext(ctx context.Context, group string
 		return GetRandomSatisfiedChannel(group, model, ignoreFirstPriority)
 	}
 	lg := logger.FromContext(ctx)
+	now := time.Now().UTC()
 	channelSyncLock.RLock()
-	// It is important to make a copy if we are going to modify or iterate outside lock,
-	// or ensure operations are safe. Here, we are just reading.
-	channelsFromCache := group2model2channels[group][model]
-
-	// Create a new slice to operate on, to avoid issues if the underlying array is changed by a concurrent Sync.
-	// And to filter out channels that might have been suspended since cache was built.
-	// However, for simplicity and given SyncChannelCache rebuilds the map,
-	// we'll rely on SyncChannelCache to clear out suspended channels periodically.
-	// A live check here would add DB calls, negating some cache benefits.
-	// The current InitChannelCache already filters by suspension.
-	// If a channel is suspended *between* syncs, this cache might serve it.
-	// The application's retry logic will then handle it.
-
-	if len(channelsFromCache) == 0 {
-		channelSyncLock.RUnlock()
-		return nil, errors.New("channel not found in memory cache")
-	}
-
-	// Make a copy to safely work with outside the lock for selection logic
-	candidateChannels := make([]*Channel, len(channelsFromCache))
-	copy(candidateChannels, channelsFromCache)
+	// The snapshot includes cooling abilities; the eligibility pass filters them by
+	// deadline (so expiry restores them) and returns a caller-owned slice that the
+	// selection below may sort in place outside the lock.
+	candidateChannels, _ := routableCachedChannelsLocked(group, model, nil, now)
 	channelSyncLock.RUnlock()
 
 	if len(candidateChannels) == 0 {
-		return nil, errors.Errorf("no channels in cache support model %s", model)
+		return nil, errors.New("channel not found in memory cache")
 	}
 
 	endIdx := len(candidateChannels)
 	// choose by priority
-	if endIdx == 0 { // Should be caught by earlier check, but as a safeguard
-		return nil, errors.New("no channels available after cache check")
-	}
 	firstChannel := candidateChannels[0]
 	if firstChannel.GetPriority() > 0 {
 		for i := range candidateChannels {
@@ -552,31 +538,9 @@ func CacheGetRandomSatisfiedChannelWithContext(ctx context.Context, group string
 
 	if config.DefaultUseMinMaxTokensModel {
 		candidateChannels = candidateChannels[:endIdx]
-
-		sort.Slice(candidateChannels, func(i, j int) bool {
-			iModelConfig, jModelConfig := candidateChannels[i].GetModelConfig(model), candidateChannels[j].GetModelConfig(model)
-			// Treat 0 as infinity (no limit)
-			if iModelConfig == nil || iModelConfig.MaxTokens == 0 {
-				return false // i has no limit, so it's not less than j
-			}
-			if jModelConfig == nil || jModelConfig.MaxTokens == 0 {
-				return true // j has no limit, so i is less than j
-			}
-
-			return iModelConfig.MaxTokens < jModelConfig.MaxTokens
-		})
-
-		minTokensChannel := candidateChannels[0]
-		minTokensModelConfig := minTokensChannel.GetModelConfig(model)
-		if minTokensModelConfig.MaxTokens > 0 {
-			for i := range candidateChannels {
-				modelConfig := candidateChannels[i].GetModelConfig(model)
-				if modelConfig.MaxTokens != minTokensModelConfig.MaxTokens {
-					endIdx = i
-					break
-				}
-			}
-		}
+		// Prefer the smallest declared max_tokens; a channel without a model
+		// config (or without max_tokens) is unbounded, never a nil dereference.
+		endIdx = keepSmallestDeclaredCapacity(candidateChannels, model, endIdx)
 	}
 
 	var channel *Channel
@@ -603,58 +567,72 @@ func CacheGetRandomSatisfiedChannelExcluding(group string, model string, ignoreF
 // CacheGetRandomSatisfiedChannelExcludingWithContext selects a channel while
 // preserving request correlation in ctx. Parameters: ctx carries the logger,
 // group and model identify the routing pool, ignoreFirstPriority selects a tier,
-// excludeChannelIds contains failed channels, and tryLargerMaxTokens enables the
-// 413 recovery policy. Returns: the selected channel or a wrapped routing error.
+// excludeChannelIds contains failed channels, and tryLargerMaxTokens treats every
+// excluded channel as a 413 rejection (see excludedCapacityFloor); the relay
+// retry loop instead passes its upstream-413 evidence to
+// CacheGetRandomSatisfiedChannelAboveCapacityWithContext. Returns: the selected
+// channel or a wrapped routing error.
 func CacheGetRandomSatisfiedChannelExcludingWithContext(ctx context.Context, group string, model string, ignoreFirstPriority bool, excludeChannelIds map[int]bool, tryLargerMaxTokens bool) (*Channel, error) {
+	capacityFloor := NoCapacityFloor
+	if tryLargerMaxTokens {
+		floor, err := excludedCapacityFloor(ctx, group, model, excludeChannelIds)
+		if err != nil {
+			return nil, errors.Wrap(err, "derive the capacity floor from excluded channels")
+		}
+		capacityFloor = floor
+	}
+	return CacheGetRandomSatisfiedChannelAboveCapacityWithContext(ctx, group, model, ignoreFirstPriority, excludeChannelIds, capacityFloor)
+}
+
+// CacheGetRandomSatisfiedChannelAboveCapacityWithContext selects a routable
+// channel for (group, model) that is not in excludeChannelIds and may serve a
+// request already rejected as too large at capacityFloor, from the highest
+// remaining priority tier (strictly lower tiers with ignoreFirstPriority) by
+// weight. It reads the memory cache when enabled and the abilities table
+// otherwise; both enforce the fixed and adaptive cooldown deadlines.
+//
+// Parameters:
+//   - ctx: carries the request logger and bounds database reads.
+//   - group, model: the routing pool; model is the caller-facing name.
+//   - ignoreFirstPriority: select strictly below the highest remaining tier.
+//   - excludeChannelIds: channel IDs already tried or skipped.
+//   - capacityFloor: the largest declared max_tokens that already answered an
+//     upstream 413 for this request (see RaiseCapacityFloor); channels declaring
+//     no more than it are skipped, channels without a declared capacity stay
+//     eligible. NoCapacityFloor applies no capacity requirement.
+//
+// Return values:
+//   - *Channel: the selected channel.
+//   - error: a routing error whose text keeps the exhaustion wording that
+//     callers classify ("channel not found in memory cache", "no available
+//     channels support model", "no channels available for model").
+func CacheGetRandomSatisfiedChannelAboveCapacityWithContext(ctx context.Context, group string, model string, ignoreFirstPriority bool, excludeChannelIds map[int]bool, capacityFloor int32) (*Channel, error) {
 	if !config.MemoryCacheEnabled {
+		if capacityFloor > NoCapacityFloor {
+			return getChannelAboveCapacityFromDB(ctx, group, model, ignoreFirstPriority, excludeChannelIds, capacityFloor)
+		}
 		return GetRandomSatisfiedChannelExcluding(group, model, ignoreFirstPriority, excludeChannelIds)
 	}
 	lg := logger.FromContext(ctx)
+	now := time.Now().UTC()
 	channelSyncLock.RLock()
-	channelsFromCache := group2model2channels[group][model]
+	// One eligibility pass applies both the cooldown deadlines and the exclusions.
+	candidateChannels, routable := routableCachedChannelsLocked(group, model, excludeChannelIds, now)
+	channelSyncLock.RUnlock()
 
-	if len(channelsFromCache) == 0 {
-		channelSyncLock.RUnlock()
+	if routable == 0 {
 		return nil, errors.New("channel not found in memory cache")
 	}
 
-	// Filter out excluded channels
-	var candidateChannels []*Channel
-	for _, channel := range channelsFromCache {
-		if !excludeChannelIds[channel.Id] {
-			candidateChannels = append(candidateChannels, channel)
-		}
-	}
-
-	// For HTTP Code 413
-	// Filter out small max_tokens channels
-	if tryLargerMaxTokens {
-		smallerMaxTokensSizes := make(map[int32]bool)
-		for _, channel := range channelsFromCache {
-			if excludeChannelIds[channel.Id] {
-				modelConfig := channel.GetModelConfig(model)
-				if modelConfig != nil {
-					smallerMaxTokensSizes[modelConfig.MaxTokens] = true
-				}
-			}
-		}
-
-		var LargerMaxTokensSizeChannels []*Channel
-		// Work on already-filtered candidateChannels, not the original channelsFromCache
-		for _, channel := range candidateChannels {
-			modelConfig := channel.GetModelConfig(model)
-			if modelConfig != nil && !smallerMaxTokensSizes[modelConfig.MaxTokens] {
-				LargerMaxTokensSizeChannels = append(LargerMaxTokensSizeChannels, channel)
-			} else if modelConfig == nil {
-				LargerMaxTokensSizeChannels = append(LargerMaxTokensSizeChannels, channel)
-			}
-		}
-
-		candidateChannels = LargerMaxTokensSizeChannels
-	}
-	channelSyncLock.RUnlock()
-
+	// HTTP 413 recovery: keep only channels that may serve a request already
+	// rejected at capacityFloor. candidateChannels is caller-owned and the cached
+	// channels are immutable snapshots, so this runs outside the lock; reading a
+	// model config parses JSON and must not delay cache writers.
+	candidateChannels = filterByCapacityFloor(candidateChannels, model, capacityFloor)
 	if len(candidateChannels) == 0 {
+		if capacityFloor > NoCapacityFloor {
+			return nil, errors.Errorf("no available channels support model %s after exclusions (capacity above %d tokens)", model, capacityFloor)
+		}
 		return nil, errors.Errorf("no available channels support model %s after exclusions", model)
 	}
 

@@ -1,5 +1,5 @@
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent } from '@/components/ui/card';
 import { Form } from '@/components/ui/form';
 import { ResponsivePageContainer } from '@/components/ui/responsive-container';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -27,6 +27,9 @@ export function EditChannelPage() {
     loading,
     isSubmitting,
     modelsCatalog,
+    defaultModelsCatalog,
+    defaultModelsStatus,
+    retryDefaultModels,
     defaultPricing,
     defaultTooling,
     defaultBaseURL,
@@ -77,11 +80,13 @@ export function EditChannelPage() {
     );
   }
 
+  // Selector options and known mapping targets come from the complete provider catalog; the Fill
+  // actions add only the zero-config default suggestions, and nothing while those are unavailable.
   const availableModels = (modelsCatalog[normalizedChannelType ?? -1] ?? [])
     .map((model) => ({ id: model, name: model }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  const currentCatalogModels = modelsCatalog[normalizedChannelType ?? -1] ?? [];
+  const defaultModels = defaultModelsCatalog[normalizedChannelType ?? -1] ?? [];
 
   // RHF invalid handler
   const onInvalid = (errors: any) => {
@@ -130,6 +135,7 @@ export function EditChannelPage() {
           }}
           unreachableMappingKeys={pendingSaveConfirmation?.unreachableMappingKeys ?? []}
           unknownMappingTargets={pendingSaveConfirmation?.unknownMappingTargets ?? []}
+          pricingGaps={pendingSaveConfirmation?.pricingGaps ?? []}
           onConfirm={confirmSave}
           onCancel={cancelSave}
           tr={tr}
@@ -169,7 +175,9 @@ export function EditChannelPage() {
                 <ChannelModelSettings
                   form={form}
                   availableModels={availableModels}
-                  currentCatalogModels={currentCatalogModels}
+                  defaultModels={defaultModels}
+                  defaultModelsStatus={defaultModelsStatus}
+                  onRetryDefaultModels={retryDefaultModels}
                   defaultPricing={defaultPricing}
                   tr={tr}
                   notify={notify}

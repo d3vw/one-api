@@ -2,7 +2,6 @@ package deepinfra
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -188,15 +187,8 @@ func buildDeepInfraError(body []byte, statusCode int) *model.ErrorWithStatusCode
 		message = http.StatusText(statusCode)
 	}
 
-	return &model.ErrorWithStatusCode{
-		Error: model.Error{
-			Message:  message,
-			Type:     errorType,
-			Code:     code,
-			RawError: errors.New(message),
-		},
-		StatusCode: statusCode,
-	}
+	// Every field describes the provider's answer, so the error is provider-marked.
+	return model.NewUpstreamError(statusCode, message, errorType, code)
 }
 
 // detailMessage renders FastAPI-style detail strings or validation issue arrays.
@@ -228,5 +220,6 @@ func detailMessage(raw json.RawMessage) string {
 		return strings.Join(messages, "; ")
 	}
 
-	return strings.TrimSpace(fmt.Sprintf("%s", raw))
+	// Any other detail is unrecognized provider data; never echo its raw JSON.
+	return ""
 }

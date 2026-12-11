@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -106,7 +106,11 @@ func getAndValidateResponseAPIRequest(c *gin.Context) (*openai.ResponseAPIReques
 	return responseAPIRequest, nil
 }
 
-// getResponseAPIPromptTokens estimates prompt tokens for Response API requests.
+// getResponseAPIPromptTokens estimates prompt tokens for Response API requests:
+// instructions, input items, the prompt template reference, and the tool and
+// text-format schemas that providers bill as input and cache with the prefix.
+// Parameters: ctx carries the request logger and responseAPIRequest is the
+// request (it is not modified). It returns the estimate, at least 10 tokens.
 func getResponseAPIPromptTokens(ctx context.Context, responseAPIRequest *openai.ResponseAPIRequest) int {
 	if responseAPIRequest == nil {
 		return 0
@@ -117,6 +121,8 @@ func getResponseAPIPromptTokens(ctx context.Context, responseAPIRequest *openai.
 	if responseAPIRequest.Prompt != nil {
 		totalTokens += countResponseAPIPromptTemplateTokens(ctx, responseAPIRequest.Prompt, responseAPIRequest.Model)
 	}
+	totalTokens += responseToolsPromptTokens(responseAPIRequest.Tools, responseAPIRequest.Model)
+	totalTokens += promptJSONTokens(responseAPIRequest.Text, responseAPIRequest.Model)
 
 	if totalTokens < 10 {
 		totalTokens = 10
@@ -363,11 +369,15 @@ func responseMessageTokenOverhead(model string) (int, int) {
 }
 
 // sanitizeResponseAPIRequest sanitizes Response API request by removing parameters not supported by reasoning models
-func sanitizeResponseAPIRequest(request *openai.ResponseAPIRequest, channelType int) {
+func sanitizeResponseAPIRequest(request *openai.ResponseAPIRequest, channelType int, actualModel ...string) {
 	if request == nil {
 		return
 	}
 	modelName := strings.TrimSpace(strings.ToLower(request.Model))
+	schemaModel := modelName
+	if len(actualModel) > 0 && strings.TrimSpace(actualModel[0]) != "" {
+		schemaModel = actualModel[0]
+	}
 
 	if isReasoningModel(modelName) {
 		request.Temperature = nil
@@ -375,7 +385,7 @@ func sanitizeResponseAPIRequest(request *openai.ResponseAPIRequest, channelType 
 	}
 
 	if request.Text != nil && request.Text.Format != nil && request.Text.Format.Schema != nil {
-		if normalized, changed := openai.NormalizeStructuredJSONSchema(request.Text.Format.Schema, channelType); changed {
+		if normalized, changed := openai.NormalizeStructuredJSONSchemaForModel(request.Text.Format.Schema, channelType, schemaModel); changed {
 			request.Text.Format.Schema = normalized
 		}
 	}
@@ -387,11 +397,11 @@ func sanitizeResponseAPIRequest(request *openai.ResponseAPIRequest, channelType 
 			tool.Type = "web_search"
 		}
 		if tool.Parameters != nil {
-			tool.Parameters, _ = openai.NormalizeStructuredJSONSchema(tool.Parameters, channelType)
+			tool.Parameters, _ = openai.NormalizeStructuredJSONSchemaForModel(tool.Parameters, channelType, schemaModel)
 		}
 		if tool.Function != nil {
 			if params, ok := tool.Function.Parameters.(map[string]any); ok && params != nil {
-				if normalized, changed := openai.NormalizeStructuredJSONSchema(params, channelType); changed {
+				if normalized, changed := openai.NormalizeStructuredJSONSchemaForModel(params, channelType, schemaModel); changed {
 					tool.Function.Parameters = normalized
 				}
 			}

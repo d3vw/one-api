@@ -5,6 +5,7 @@ import { useForm } from 'react-hook-form';
 import { describe, expect, it, vi } from 'vitest';
 
 import { TooltipProvider } from '@/components/ui/tooltip';
+import type { ChannelDefaultModelsStatus } from '../../hooks/channelModelCatalogs';
 import type { ChannelForm, ChannelFormInput, ChannelFormMethods } from '../../schemas';
 import { ChannelModelSettings } from '../ChannelModelSettings';
 
@@ -64,7 +65,10 @@ interface TestHarnessProps {
   onReady: (form: ChannelFormMethods) => void;
   defaultValues?: Partial<ChannelForm>;
   availableModels?: { id: string; name: string }[];
-  currentCatalogModels?: string[];
+  defaultModels?: string[];
+  defaultModelsStatus?: ChannelDefaultModelsStatus;
+  onRetryDefaultModels?: () => Promise<void>;
+  notify?: (options: any) => void;
 }
 
 /**
@@ -73,7 +77,16 @@ interface TestHarnessProps {
  * @param onReady - callback to expose the form instance.
  * @returns The rendered ChannelModelSettings component.
  */
-const TestHarness = ({ defaultPricing, onReady, defaultValues, availableModels = [], currentCatalogModels = [] }: TestHarnessProps) => {
+const TestHarness = ({
+  defaultPricing,
+  onReady,
+  defaultValues,
+  availableModels = [],
+  defaultModels = [],
+  defaultModelsStatus = 'ready',
+  onRetryDefaultModels = async () => {},
+  notify = vi.fn(),
+}: TestHarnessProps) => {
   const form = useForm<ChannelFormInput, unknown, ChannelForm>({
     defaultValues: {
       ...baseDefaults,
@@ -94,10 +107,12 @@ const TestHarness = ({ defaultPricing, onReady, defaultValues, availableModels =
       <ChannelModelSettings
         form={form}
         availableModels={availableModels}
-        currentCatalogModels={currentCatalogModels}
+        defaultModels={defaultModels}
+        defaultModelsStatus={defaultModelsStatus}
+        onRetryDefaultModels={onRetryDefaultModels}
         defaultPricing={defaultPricing}
         tr={tr}
-        notify={vi.fn()}
+        notify={notify}
       />
     </TooltipProvider>
   );
@@ -137,7 +152,7 @@ describe('ChannelModelSettings', () => {
           { id: 'public-alias', name: 'public-alias' },
           { id: 'missing-model', name: 'missing-model' },
         ]}
-        currentCatalogModels={['public-alias']}
+        defaultModels={['public-alias']}
       />
     );
 
@@ -157,7 +172,7 @@ describe('ChannelModelSettings', () => {
           model_mapping: '{"ghost-alias":"gpt-4o","public-alias":"gpt-4o"}',
         }}
         availableModels={[{ id: 'public-alias', name: 'public-alias' }]}
-        currentCatalogModels={['public-alias']}
+        defaultModels={['public-alias']}
       />
     );
 
@@ -248,7 +263,7 @@ describe('ChannelModelSettings', () => {
           model_mapping: '{"public-alias":"gpt-4o"}',
         }}
         availableModels={[{ id: 'public-alias', name: 'public-alias' }]}
-        currentCatalogModels={['public-alias']}
+        defaultModels={['public-alias']}
       />
     );
 
@@ -279,5 +294,123 @@ describe('ChannelModelSettings', () => {
     expect(
       screen.getByText('These mapping targets are not recognized as models for this channel: public-alias → gpt-4o')
     ).toBeInTheDocument();
+  });
+
+  describe('complete catalog versus default suggestions', () => {
+    // availableModels is the complete provider catalog; defaultModels the zero-config suggestions.
+    const fullCatalog = ['llama-3.1-8b-instant', 'openai/gpt-oss-120b', 'minimaxai/minimax-m2.7'].map((id) => ({ id, name: id }));
+    const defaultModels = ['llama-3.1-8b-instant', 'openai/gpt-oss-120b'];
+
+    it('offers the complete catalog while Fill Related and Fill All add only the default suggestions', async () => {
+      const user = userEvent.setup();
+      let formRef: ChannelFormMethods | null = null;
+      render(
+        <TestHarness
+          defaultPricing=""
+          onReady={(form) => {
+            formRef = form;
+          }}
+          defaultValues={{ models: ['custom-alias'] }}
+          availableModels={fullCatalog}
+          defaultModels={defaultModels}
+        />
+      );
+
+      expect(screen.getByTitle('minimaxai/minimax-m2.7')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Fill Related (2)' }));
+      expect(formRef!.getValues('models')).toEqual(['custom-alias', ...defaultModels]);
+
+      formRef!.setValue('models', ['custom-alias']);
+      await user.click(screen.getByRole('button', { name: 'Fill All (2)' }));
+      expect(formRef!.getValues('models')).toEqual(['custom-alias', ...defaultModels]);
+    });
+
+    it('adds nothing and retries while the default suggestions are unavailable', async () => {
+      const user = userEvent.setup();
+      const notify = vi.fn();
+      const onRetryDefaultModels = vi.fn(async () => {});
+      let formRef: ChannelFormMethods | null = null;
+      render(
+        <TestHarness
+          defaultPricing=""
+          onReady={(form) => {
+            formRef = form;
+          }}
+          defaultValues={{ models: ['custom-alias'] }}
+          availableModels={fullCatalog}
+          defaultModels={[]}
+          defaultModelsStatus="unavailable"
+          onRetryDefaultModels={onRetryDefaultModels}
+          notify={notify}
+        />
+      );
+
+      expect(screen.getByRole('alert')).toHaveTextContent('Default model suggestions could not be loaded');
+      await user.click(screen.getByRole('button', { name: 'Fill Related (0)' }));
+      await user.click(screen.getByRole('button', { name: 'Fill All (0)' }));
+      expect(formRef!.getValues('models')).toEqual(['custom-alias']);
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(notify).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', title: 'Default models unavailable' }));
+      expect(onRetryDefaultModels).toHaveBeenCalledTimes(2);
+
+      await user.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(onRetryDefaultModels).toHaveBeenCalledTimes(3);
+    });
+
+    it('adds nothing and shows no notice while the default suggestions are loading', async () => {
+      const user = userEvent.setup();
+      const notify = vi.fn();
+      let formRef: ChannelFormMethods | null = null;
+      render(
+        <TestHarness
+          defaultPricing=""
+          onReady={(form) => {
+            formRef = form;
+          }}
+          defaultValues={{ models: ['custom-alias'] }}
+          availableModels={fullCatalog}
+          defaultModels={defaultModels}
+          defaultModelsStatus="loading"
+          notify={notify}
+        />
+      );
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Fill Related (2)' }));
+      expect(formRef!.getValues('models')).toEqual(['custom-alias']);
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it('recognizes an explicitly priced target that is not a default suggestion', () => {
+      render(
+        <TestHarness
+          defaultPricing=""
+          onReady={() => {}}
+          defaultValues={{ models: ['m2'], model_mapping: '{"m2":"minimaxai/minimax-m2.7"}' }}
+          availableModels={fullCatalog}
+          defaultModels={defaultModels}
+        />
+      );
+
+      expect(screen.queryByText(/mapping targets are not recognized/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/are not in Supported Models/)).not.toBeInTheDocument();
+    });
+
+    it('still flags a genuinely unknown target', () => {
+      render(
+        <TestHarness
+          defaultPricing=""
+          onReady={() => {}}
+          defaultValues={{ models: ['m2'], model_mapping: '{"m2":"minimaxai/minimax-m2.7-typo"}' }}
+          availableModels={fullCatalog}
+          defaultModels={defaultModels}
+        />
+      );
+
+      expect(
+        screen.getByText('These mapping targets are not recognized as models for this channel: m2 → minimaxai/minimax-m2.7-typo')
+      ).toBeInTheDocument();
+    });
   });
 });

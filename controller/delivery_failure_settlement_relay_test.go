@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
-	glog "github.com/Laisky/go-utils/v6/log"
+	glog "github.com/Laisky/go-utils/v7/log"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/Laisky/zap/zapcore"
 	"github.com/Laisky/zap/zaptest/observer"
@@ -170,8 +170,8 @@ func TestRelayDeliveryFailureSettlesOnce(t *testing.T) {
 
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
-			gmw.SetLogger(c, lg)
 			c.Request = httptest.NewRequest(http.MethodPost, surface.path, strings.NewReader(surface.request))
+			gmw.SetLogger(c, lg)
 			c.Request.Header.Set("Content-Type", "application/json")
 			cause := stderrors.New("synthetic downstream delivery failure")
 			var writes atomic.Int32

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -172,7 +172,7 @@ func responseAPIResponseToClaude(c *gin.Context, r *responseAPIResponse) relaymo
 				Type:  claudeBlockToolUse,
 				ID:    ids.Allocate(callID),
 				Name:  toolnamesafe.RestoreToolName(c, item.Name),
-				Input: ClaudeToolInputFromArguments(item.Arguments),
+				Input: ClaudeToolInput(c, item.Name, item.Arguments),
 			})
 		}
 	}
@@ -220,7 +220,11 @@ func chatResponseToClaude(c *gin.Context, r *chatTextResponse) relaymodel.Claude
 			out.Content = append(out.Content, relaymodel.ClaudeContent{Type: claudeBlockThinking, Thinking: thinking})
 		}
 
-		if choice.Message.Content != nil {
+		choiceStart := len(out.Content)
+
+		if blocks, native := claudeGoogleTextBlocks(choice.Message); native {
+			out.Content = append(out.Content, blocks...)
+		} else if choice.Message.Content != nil {
 			switch content := choice.Message.Content.(type) {
 			case string:
 				if content != "" {
@@ -246,13 +250,16 @@ func chatResponseToClaude(c *gin.Context, r *chatTextResponse) relaymodel.Claude
 					name, args = tc.Function.Name, tc.Function.Arguments
 				}
 				out.Content = append(out.Content, relaymodel.ClaudeContent{
-					Type:  claudeBlockToolUse,
-					ID:    ids.Allocate(tc.Id),
-					Name:  name,
-					Input: ClaudeToolInputFromArguments(args),
+					Type:         claudeBlockToolUse,
+					ID:           ids.Allocate(tc.Id),
+					Name:         name,
+					Input:        ClaudeToolInput(c, name, args),
+					ExtraContent: tc.ExtraContent,
 				})
 			}
 		}
+
+		copy(out.Content[choiceStart:], claudePositionedBlocks(out.Content[choiceStart:]))
 
 		if choice.FinishReason != "" {
 			stopReason = ClaudeStopReasonFromChatFinish(choice.FinishReason)
@@ -261,6 +268,30 @@ func chatResponseToClaude(c *gin.Context, r *chatTextResponse) relaymodel.Claude
 
 	out.StopReason = FinalizeClaudeStopReason(stopReason, ClaudeContentHasToolUse(out.Content))
 	return out
+}
+
+// claudePositionedBlocks restores one choice's text/tool order only for a complete gateway position permutation.
+// Parameters: blocks are the projected content and tool blocks. Returns a reordered copy when
+// every block has one unique position, or the established projection unchanged when metadata
+// is absent, incomplete or invalid. It never infers positions or changes block contents.
+func claudePositionedBlocks(blocks []relaymodel.ClaudeContent) []relaymodel.ClaudeContent {
+	if len(blocks) == 0 {
+		return blocks
+	}
+	if _, present := relaymodel.GeminiPartIndex(blocks[0].ExtraContent); !present {
+		return blocks
+	}
+	ordered := make([]relaymodel.ClaudeContent, len(blocks))
+	seen := make([]bool, len(blocks))
+	for _, block := range blocks {
+		position, present := relaymodel.GeminiPartIndex(block.ExtraContent)
+		if !present || position < 0 || position >= len(blocks) || seen[position] {
+			return blocks
+		}
+		ordered[position] = block
+		seen[position] = true
+	}
+	return ordered
 }
 
 // ConvertOpenAIStreamToClaudeSSE reads an OpenAI-compatible Chat Completions or
@@ -280,8 +311,8 @@ func ConvertOpenAIStreamToClaudeSSE(c *gin.Context, resp *http.Response, promptT
 	// Prepare client for SSE
 	common.SetEventStreamHeaders(c)
 
-	observer := relaymodel.NewResponseUsageAccumulator(true)
-	lineReader := commonsse.NewLineReader(&claudeUsageReader{reader: resp.Body, observer: observer}, commonsse.DefaultLineBufferSize)
+	usageReader := &claudeUsageReader{reader: resp.Body, observer: relaymodel.NewResponseUsageAccumulator(true)}
+	lineReader := commonsse.NewLineReader(usageReader, commonsse.DefaultLineBufferSize)
 
 	// Wrap the reader with heartbeats to prevent reverse-proxy timeouts (e.g. Cloudflare 524).
 	hbr := render.NewHeartbeatLineReader(c, lineReader, render.DefaultHeartbeatInterval)
@@ -339,10 +370,8 @@ func ConvertOpenAIStreamToClaudeSSE(c *gin.Context, resp *http.Response, promptT
 	// receipt is the completion signal, as on the native Responses relay.
 	// Without either, the stream was interrupted and output is estimated
 	// conservatively from what was observed.
-	if !upstreamDone && !tr.settledByReceipt() {
-		observer.MarkIncomplete()
-	}
-	usage := observer.Finish(promptTokens, func(text string) int { return CountTokenText(text, modelName) })
+	usage := usageReader.finish(!upstreamDone && !tr.settledByReceipt(), promptTokens,
+		func(text string) int { return CountTokenText(text, modelName) })
 
 	switch {
 	case em.Failed():
@@ -359,6 +388,10 @@ func ConvertOpenAIStreamToClaudeSSE(c *gin.Context, resp *http.Response, promptT
 	}
 	if dropped := em.Dropped(); dropped > 0 {
 		lg.Debug("suppressed out-of-order Claude stream events", zap.Int("dropped", dropped))
+	}
+	if malformed := em.MalformedToolInputs(); malformed > 0 {
+		lg.Warn("upstream tool call arguments are not a JSON object; rendered as INVALID_JSON input",
+			zap.Int("tool_calls", malformed))
 	}
 	if writeErr := em.Err(); writeErr != nil {
 		lg.Debug("Claude SSE downstream write failed", zap.Error(writeErr))

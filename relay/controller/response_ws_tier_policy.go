@@ -59,7 +59,7 @@ func newResponseWSTierFunding(c *gin.Context, meta *metalib.Meta, handshakeHold 
 		modelRatio:       pricing.ResolveModelRatioAt(meta.ActualModelName, configs, ratios, provider, meta.StartTime),
 		groupRatio:       group,
 		provider:         provider,
-		enabled:          known && len(cfg.Tiers) > 0 && group != 0,
+		enabled:          known && promptCacheContractFor(meta, meta.ActualModelName).completeAdmission(cfg) && group != 0,
 		reserved:         handshakeHold,
 	}
 }
@@ -215,7 +215,9 @@ func (s *responseWSTierFunding) additionalQuote(ctx context.Context, frame []byt
 	if request.MaxOutputTokens != nil {
 		maxOutput = *request.MaxOutputTokens
 	}
-	write5m, write1h, err := tierAdmissionCacheWrites(json.RawMessage(frame))
+	// WebSocket frames are forwarded unchanged, so a required explicit-mode pin
+	// cannot be applied and the frame is refused instead (nil request context).
+	write5m, write1h, err := tierAdmissionCacheWritesForDispatch(nil, &s.meta, request.Model, json.RawMessage(frame), prompt, s.configs, s.provider)
 	if err != nil {
 		return 0, 0, errors.Wrap(err, "inspect WebSocket tiered cache controls")
 	}
@@ -224,7 +226,7 @@ func (s *responseWSTierFunding) additionalQuote(ctx context.Context, frame []byt
 		ModelRatio: s.modelRatio, ChannelModelRatio: s.modelRatios, GroupRatio: s.groupRatio,
 		ChannelModelConfigs: s.configs, ChannelCompletionRatio: s.completionRatios,
 		PricingAdaptor: s.provider, RequestTime: s.meta.StartTime,
-	}, maxOutput, 0, quotautil.AdmissionOptions{CacheWrite5m: write5m, CacheWrite1h: write1h})
+	}, maxOutput, 0, promptCacheContractFor(&s.meta, request.Model).admissionOptions(write5m, write1h, 0))
 	if err != nil {
 		return 0, 0, errors.Wrap(err, "quote WebSocket inherited tier allowance")
 	}

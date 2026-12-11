@@ -7,12 +7,11 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
 	"github.com/Laisky/one-api/common"
-	"github.com/Laisky/one-api/common/config"
 	"github.com/Laisky/one-api/common/ctxkey"
 	"github.com/Laisky/one-api/common/helper"
 	commonsse "github.com/Laisky/one-api/common/sse"
@@ -59,20 +58,44 @@ func ConvertRequest(request model.GeneralOpenAIRequest) *ChatRequest {
 		},
 	}
 	if chatRequest.Parameters.MaxTokens == 0 {
-		chatRequest.Parameters.MaxTokens = config.DefaultMaxToken
+		chatRequest.Parameters.MaxTokens = request.FallbackMaxTokens()
 	}
 	return chatRequest
 }
 
-func ConvertEmbeddingRequest(request model.GeneralOpenAIRequest) *EmbeddingRequest {
+// ConvertEmbeddingRequest converts an OpenAI embeddings request to the
+// DashScope text-embedding body. The endpoint accepts only text, so any
+// non-string input (media objects, token IDs) is refused instead of being
+// silently dropped, which would embed and bill a different input than the
+// client sent. Parameters: request is the mapped request. It returns the
+// DashScope request or a validation error.
+func ConvertEmbeddingRequest(request model.GeneralOpenAIRequest) (*EmbeddingRequest, error) {
+	var texts []string
+	switch input := request.Input.(type) {
+	case string:
+		texts = []string{input}
+	case []string:
+		texts = input
+	case []any:
+		texts = make([]string, 0, len(input))
+		for _, item := range input {
+			text, ok := item.(string)
+			if !ok {
+				return nil, errors.New("ali embedding input validation failed: the DashScope text-embedding endpoint accepts only strings")
+			}
+			texts = append(texts, text)
+		}
+	default:
+		return nil, errors.New("ali embedding input validation failed: input must be a string or an array of strings")
+	}
 	return &EmbeddingRequest{
 		Model: request.Model,
 		Input: struct {
 			Texts []string `json:"texts"`
 		}{
-			Texts: request.ParseInput(),
+			Texts: texts,
 		},
-	}
+	}, nil
 }
 
 func ConvertImageRequest(request model.ImageRequest) *ImageRequest {
@@ -101,17 +124,10 @@ func EmbeddingHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStat
 	}
 
 	if aliResponse.Code != "" {
-		errType := model.ErrorType(aliResponse.Code)
-		return &model.ErrorWithStatusCode{
-			Error: model.Error{
-				Message:  aliResponse.Message,
-				Type:     errType,
-				Param:    aliResponse.RequestId,
-				Code:     aliResponse.Code,
-				RawError: errors.New(aliResponse.Message),
-			},
-			StatusCode: resp.StatusCode,
-		}, nil
+		// The provider reported the failure, so keep its fields and mark the
+		// error FromUpstream (a provider "one_api_error" code is not ours).
+		return model.NewUpstreamError(resp.StatusCode, aliResponse.Message, model.ErrorType(aliResponse.Code), aliResponse.Code,
+			model.WithUpstreamErrorParam(aliResponse.RequestId)), nil
 	}
 	requestModel := c.GetString(ctxkey.RequestModel)
 	fullTextResponse := embeddingResponseAli2OpenAI(&aliResponse)
@@ -134,7 +150,9 @@ func embeddingResponseAli2OpenAI(response *EmbeddingResponse) *openai.EmbeddingR
 		Object: "list",
 		Data:   make([]openai.EmbeddingResponseItem, 0, len(response.Output.Embeddings)),
 		Model:  "text-embedding-v1",
-		Usage:  model.Usage{TotalTokens: response.Usage.TotalTokens},
+		// DashScope text-embedding reports only total_tokens, which counts the
+		// input; without prompt_tokens settlement saw no billable usage.
+		Usage: model.Usage{PromptTokens: response.Usage.TotalTokens, TotalTokens: response.Usage.TotalTokens},
 	}
 
 	for _, item := range response.Output.Embeddings {
@@ -195,6 +213,18 @@ func responseAli2OpenAI(response *ChatResponse) *openai.TextResponse {
 	return &fullTextResponse
 }
 
+// aliStreamEnded reports whether a DashScope stream event is the final one:
+// its choice carries a finish_reason other than DashScope's "null"
+// placeholder. Parameters: aliResponse is the parsed event. Returns: true for
+// the final event.
+func aliStreamEnded(aliResponse *ChatResponse) bool {
+	if len(aliResponse.Output.Choices) == 0 {
+		return false
+	}
+	reason := aliResponse.Output.Choices[0].FinishReason
+	return reason != "" && reason != "null"
+}
+
 func streamResponseAli2OpenAI(aliResponse *ChatResponse) *openai.ChatCompletionsStreamResponse {
 	if len(aliResponse.Output.Choices) == 0 {
 		return nil
@@ -224,6 +254,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 	common.SetEventStreamHeaders(c)
 
 	var streamErr error
+	providerEnded := false
 	for {
 		line, err := lineReader.Next()
 		if err != nil {
@@ -241,6 +272,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 				lg.Error("error unmarshalling oversized stream response", zap.Error(err))
 				continue
 			}
+			providerEnded = providerEnded || aliStreamEnded(&aliResponse)
 			if aliResponse.Usage.OutputTokens != 0 {
 				applyAliStreamUsage(&usage, aliResponse.Usage)
 			}
@@ -266,6 +298,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 			lg.Error("error unmarshalling stream response: ", zap.Error(err))
 			continue
 		}
+		providerEnded = providerEnded || aliStreamEnded(&aliResponse)
 		if aliResponse.Usage.OutputTokens != 0 {
 			applyAliStreamUsage(&usage, aliResponse.Usage)
 		}
@@ -281,6 +314,11 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 
 	if streamErr != nil {
 		lg.Error("error reading stream: ", zap.Error(streamErr))
+	}
+	// A read error or EOF before the provider's end event is an interruption;
+	// report it so a Claude client never sees the stream as complete.
+	if streamErr != nil || !providerEnded {
+		openai_compatible.MarkStreamInterrupted(c)
 	}
 
 	openai_compatible.FinalizeStreamWithBridge(c, &usage)
@@ -312,17 +350,10 @@ func Handler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusCode, *
 		return openai.ErrorWrapper(errors.WithStack(err), "unmarshal_response_body_failed", http.StatusInternalServerError), nil
 	}
 	if aliResponse.Code != "" {
-		errType := model.ErrorType(aliResponse.Code)
-		return &model.ErrorWithStatusCode{
-			Error: model.Error{
-				Message:  aliResponse.Message,
-				Type:     errType,
-				Param:    aliResponse.RequestId,
-				Code:     aliResponse.Code,
-				RawError: errors.New(aliResponse.Message),
-			},
-			StatusCode: resp.StatusCode,
-		}, nil
+		// The provider reported the failure, so keep its fields and mark the
+		// error FromUpstream (a provider "one_api_error" code is not ours).
+		return model.NewUpstreamError(resp.StatusCode, aliResponse.Message, model.ErrorType(aliResponse.Code), aliResponse.Code,
+			model.WithUpstreamErrorParam(aliResponse.RequestId)), nil
 	}
 	fullTextResponse := responseAli2OpenAI(&aliResponse)
 	fullTextResponse.Model = "qwen"

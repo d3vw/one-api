@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -187,6 +187,8 @@ func testChannel(ctx context.Context, channel *model.Channel, request *relaymode
 		zap.Int("api_type", apiType),
 		zap.String("request_path", c.Request.URL.Path),
 	)
+	// Probe with the same omitted-limit default real traffic gets.
+	request.DefaultMaxTokens = pricing.DefaultMaxOutputTokens(request.Model, channel.GetModelPriceConfigsWithContext(ctx), adaptor, meta.StartTime)
 	convertedRequest, err := adaptor.ConvertRequest(c, relaymode.ChatCompletions, request)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to convert request"), nil
@@ -331,7 +333,7 @@ func TestChannel(c *gin.Context) {
 	id, err := resolveChannelRef(c.Param("id"))
 	if err != nil {
 		lg.Debug("invalid channel id", zap.Error(err))
-		helper.RespondError(c, err)
+		respondResourceRefError(c, err)
 		return
 	}
 

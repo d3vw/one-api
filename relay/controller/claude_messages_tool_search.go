@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/Laisky/errors/v2"
-	gmw "github.com/Laisky/gin-middlewares/v7"
+	gmw "github.com/Laisky/one-api/internal/requestctx"
 	"github.com/Laisky/zap"
 	"github.com/gin-gonic/gin"
 
@@ -155,7 +155,7 @@ func injectDeferredMCPToolsForToolSearch(c *gin.Context, request *ClaudeMessages
 			var inputSchema any
 			if entry.Tool.InputSchema != "" {
 				var schema map[string]any
-				if err := json.Unmarshal([]byte(entry.Tool.InputSchema), &schema); err == nil {
+				if err := mcp.DecodeJSON([]byte(entry.Tool.InputSchema), &schema); err == nil {
 					inputSchema = schema
 				}
 			}
@@ -247,7 +247,7 @@ func executeClaudeToolSearchMCPLoop(
 	groupRatio := c.GetFloat64(ctxkey.ChannelRatio)
 	ratio := modelRatio * groupRatio
 	tierConfig, _ := pricing.ResolveModelConfigRatioOnly(request.Model, channelModelConfigs, pricingAdaptor, meta.StartTime)
-	tiered := len(tierConfig.Tiers) > 0
+	tiered := promptCacheContractFor(meta, request.Model).completeAdmission(tierConfig)
 
 	var accumulated *relaymodel.Usage
 	var incrementalCharged int64
